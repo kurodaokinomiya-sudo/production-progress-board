@@ -22,7 +22,7 @@ function harness(seconds) {
     setInterval: (fn, ms) => { const id = ++nextId; installed++; intervals.set(id, { fn, ms, due: now + ms }); return id; },
     clearInterval: id => intervals.delete(id),
   });
-  vm.runInContext(`${source.replace(/\ninit\(\);\s*$/, "")}\nglobalThis.ui = { state, api, init, refreshData, startAutoSync, handleAccessRequired, loadDeferredData, deferredReads, refreshIntakeAfterImport, backgroundOperations, pendingProcessSaves, setPinch(value) { ledgerPinch = value; }, saveRevision() { mutationRevision++; processSaveRevision++; } };`, c);
+  vm.runInContext(`${source.replace(/\ninit\(\);\s*$/, "")}\nglobalThis.ui = { state, api, init, refreshData, refreshWithFeedback, startAutoSync, handleAccessRequired, loadDeferredData, deferredReads, refreshIntakeAfterImport, backgroundOperations, pendingProcessSaves, setPinch(value) { ledgerPinch = value; }, saveRevision() { mutationRevision++; processSaveRevision++; } };`, c);
   for (const name of ["applyTheme", "renderSkeletons", "bindEvents", "bindLedgerDisplay", "switchView", "setStartupState", "setConnection", "renderAll", "renderActiveView", "renderIntakeBadge", "renderAiImportStatus", "showToast", "reconcilePolishingRetry", "renderBackgroundActivity"]) c[name] = () => {};
   c.ui.api.getSnapshot = (request) => { calls++; requests.push(request); return Promise.resolve().then(() => result(request)); };
   return { ...c.ui, document, intervals, c, requests, calls: () => calls, installed: () => installed,
@@ -87,6 +87,25 @@ test("N06 failed first fetch recovers on the default timer and adopts another de
   await h.advance(10000);
   assert.equal(h.calls(), 4);
   assert.equal(h.installed(), 3);
+});
+
+test("manual refresh clears progress when a joined history request fails", async () => {
+  const h = harness();
+  await h.init();
+  const phases = [], buttonStates = [], toasts = [];
+  h.c.setRefreshFeedback = phase => phases.push(phase);
+  h.c.setButtonState = (_button, state) => buttonStates.push(state);
+  h.c.showToast = (message, options) => toasts.push({ message, tone: options.tone });
+  h.respond(() => { throw new Error("history unavailable"); });
+
+  const history = h.refreshData({ quiet: true, historyOnly: true });
+  const rejected = assert.rejects(history, /history unavailable/);
+  await h.refreshWithFeedback();
+  await rejected;
+
+  assert.deepEqual(phases, ["loading", undefined]);
+  assert.deepEqual(buttonStates, ["loading", null]);
+  assert.deepEqual(toasts, [{ message: "データを読み込めませんでした。history unavailable", tone: "error" }]);
 });
 
 test("N06 quiet timer preserves hidden/save/pinch suppression and skips overlapping snapshots", async () => {

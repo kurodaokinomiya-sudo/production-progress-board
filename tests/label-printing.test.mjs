@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import test from "node:test";
+import { sheetsFixture } from "./helpers/sheets-fixture.mjs";
 
 const sources = await Promise.all(["Config.gs", "Parser.gs", "Repository.gs"].map(
   (name) => readFile(new URL(`../apps-script/${name}`, import.meta.url), "utf8"),
@@ -111,4 +112,86 @@ test("対象の版数が一つでも古ければ部分書込を行わない", ()
 
   assert.deepEqual(fixture.jobs(), before);
   assert.equal(fixture.writes.length, 0);
+});
+
+async function retryFixture() {
+  const h = await sheetsFixture();
+  const c = h.context;
+  const first = c.saveJob({ customer: "合成", product: "鋭匙鉗子", quantity: 4, labelPrintStatus: "waiting" });
+  const process = { id: first.id, version: first.version, requestId: "fixture-process",
+    stages: { welding: { status: "working", assignee: "豊" } } };
+  const withProcess = c.saveJobProcess(process);
+  const second = c.saveJob({ customer: "合成", product: "ケリソンパンチ", quantity: 5, labelPrintStatus: "waiting" });
+  const request = { requestId: "fixture-print", jobs: [withProcess, second].map(({ id, version }) => ({ id, version })) };
+  const printLogs = () => Array.from(c.readRows_(c.APP.SHEETS.LOG, c.APP.LOG_HEADERS).filter(row => row.action === "label.print"),
+    row => [row.entityId, JSON.parse(row.detailJson)]);
+  return { ...h, c, process, withProcess, second, request, printLogs };
+}
+
+test("two-job label print retries the remaining job after the second row fails, keeping the first update and audit", async () => {
+  const h = await retryFixture(), { c, withProcess, second, request } = h;
+  h.state.beforeWrite = ({ name, row }) => {
+    if (name === c.APP.SHEETS.JOBS && row === 3) throw new Error("synthetic second job failure");
+  };
+  assert.throws(() => c.markLabelsPrinted(request), /synthetic second job failure/);
+  h.state.beforeWrite = null;
+  const [printed, waiting] = c.readJobs_();
+  assert.equal(printed.labelPrintStatus, "printed");
+  assert.equal(waiting.labelPrintStatus, "waiting");
+  assert.equal(h.printLogs().length, 1);
+
+  const retried = c.markLabelsPrinted(request);
+  assert.equal(retried[0].version, withProcess.version + 1);
+  assert.equal(retried[0].labelPrintedAt, printed.labelPrintedAt);
+  assert.equal(retried[1].version, second.version + 1);
+  assert.equal(retried[1].labelPrintStatus, "printed");
+  assert.deepEqual(h.printLogs().map(([id, detail]) => [id, detail.requestId]), [
+    [withProcess.id, request.requestId], [second.id, request.requestId],
+  ]);
+  const writes = h.state.writes;
+  assert.deepEqual(c.markLabelsPrinted(request), retried);
+  assert.equal(c.saveJobProcess(h.process).version, retried[0].version, "the earlier process receipt was preserved");
+  assert.equal(h.state.writes, writes);
+});
+
+for (const phase of ["beforeWrite", "afterWrite"]) {
+  test(`label print reconciles one audit after a ${phase} audit error`, async () => {
+    const h = await retryFixture(), { c, request } = h;
+    h.state[phase] = ({ name, rows }) => {
+      if (name === c.APP.SHEETS.LOG && rows[0][1] === "label.print") throw new Error("synthetic audit failure");
+    };
+    assert.throws(() => c.markLabelsPrinted(request), /synthetic audit failure/);
+    h.state[phase] = null;
+    const first = c.readJobs_()[0];
+    assert.equal(first.labelPrintStatus, "printed");
+    assert.equal(h.printLogs().length, phase === "beforeWrite" ? 0 : 1);
+
+    const saved = c.markLabelsPrinted(request);
+    assert.equal(saved[0].version, first.version);
+    assert.equal(saved[0].labelPrintedAt, first.labelPrintedAt);
+    assert.deepEqual(h.printLogs().map(([id, detail]) => [id, detail.printedAt]), Array.from(saved, row => [row.id, row.labelPrintedAt]));
+  });
+}
+
+test("a real label edit blocks the old partially applied print operation and permits a new confirmation", async () => {
+  const h = await retryFixture(), { c, request, second } = h;
+  h.state.beforeWrite = ({ name, row }) => {
+    if (name === c.APP.SHEETS.JOBS && row === 3) throw new Error("synthetic second job failure");
+  };
+  assert.throws(() => c.markLabelsPrinted(request), /synthetic second job failure/);
+  h.state.beforeWrite = null;
+  const first = c.readJobs_()[0];
+  const changed = c.saveJob({ ...first, quantity: first.quantity + 1 });
+  assert.equal(changed.labelPrintStatus, "reprint");
+  const writes = h.state.writes;
+  assert.throws(() => c.markLabelsPrinted(request), /別の端末で更新されています/);
+  assert.equal(h.state.writes, writes);
+  assert.equal(c.readJobs_()[1].labelPrintStatus, "waiting");
+
+  const newPrint = c.markLabelsPrinted({ requestId: "fixture-reprint", jobs: [
+    { id: changed.id, version: changed.version }, { id: second.id, version: second.version },
+  ] });
+  assert.deepEqual(Array.from(newPrint, job => job.labelPrintStatus), ["printed", "printed"]);
+  assert.equal(newPrint[0].quantity, changed.quantity);
+  assert.equal(h.printLogs().length, 3);
 });

@@ -10,8 +10,9 @@ import { localAiStatus, parseLocalOrderAi, diagnoseLocalAi } from "./local-ai-im
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const realRoot = await realpath(root);
-const port = Number(process.env.PROGRESS_BOARD_PORT || 4173);
-const qaMode = process.env.PROGRESS_BOARD_QA_MODE === "1";
+const motionPreview = process.argv.includes("--microinteractions-preview");
+const port = Number(process.env.PROGRESS_BOARD_PORT || (motionPreview ? 4174 : 4173));
+const qaMode = motionPreview || process.env.PROGRESS_BOARD_QA_MODE === "1";
 const mime = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -57,13 +58,33 @@ function localRequestOrigin(request) {
 
 function assetScope(requested) {
   if (requested === "/tokens.css") return { path: "tokens.css", root: realRoot };
+  if (motionPreview && requested === "/microinteractions-preview.js") {
+    return { path: "tools/microinteractions-preview.js", root: path.join(realRoot, "tools") };
+  }
   const source = requested.match(/^\/src\/([A-Za-z0-9._-]+\.(?:html|css|js))$/);
   if (source) return { path: `src/${source[1]}`, root: path.join(realRoot, "src") };
-  if (qaMode) {
+  if (qaMode && !motionPreview) {
     const bundle = requested.match(/^\/dist\/(Index|Access)\.html$/);
     if (bundle) return { path: `dist/${bundle[1]}.html`, root: path.join(realRoot, "dist") };
   }
   return null;
+}
+
+function previewAsset(requested, body) {
+  if (!motionPreview) return body;
+  if (requested === "/src/index.html" || requested === "/src/access.html") {
+    return body.toString("utf8").replace("</head>", '<script src="/microinteractions-preview.js" defer></script>\n  </head>');
+  }
+  if (requested === "/src/app.js") {
+    const script = body.toString("utf8");
+    const entry = "new MockApi()";
+    if (!script.includes(entry)) throw new Error("Preview API entry is missing");
+    return script
+      .replace(entry, "window.MotionPreview.createApi(new MockApi(), LOCAL_PDF_ENGINE_VERSION)")
+      .replace('"production-board-demo-v2"', '"production-board-motion-preview-v1"')
+      .replace('BroadcastChannel("production-board-demo")', 'BroadcastChannel("production-board-motion-preview")');
+  }
+  return body;
 }
 
 function isWithin(parent, candidate) {
@@ -165,7 +186,7 @@ const server = createServer(async (request, response) => {
     if (!isWithin(scope.root, resolvedTarget)) throw new Error("outside asset scope");
     const info = await stat(resolvedTarget);
     if (!info.isFile()) throw new Error("not a file");
-    const body = await readFile(resolvedTarget);
+    const body = previewAsset(requested, await readFile(resolvedTarget));
     response.writeHead(200, { "Content-Type": mime[path.extname(resolvedTarget).toLowerCase()] || "application/octet-stream", "Cache-Control": "no-store" });
     response.end(body);
   } catch {

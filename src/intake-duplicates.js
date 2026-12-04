@@ -72,6 +72,18 @@ var IntakeDuplicates = (function () {
     return (firstHash >>> 0).toString(16) + "-" + (secondHash >>> 0).toString(16);
   }
 
+  function reviewRevision(candidate) {
+    var parsed = Object.assign(Object.create(null), candidate.parsed);
+    // An approval retry may have recorded the duplicate audit before saving the job.
+    delete parsed._duplicateApproval;
+    var content = [candidate.id, candidate.updatedAt || "", candidate.sourceType || "",
+      candidate.sourceRef || "", candidate.originalText || "", parsed];
+    return hash(JSON.stringify(content, function(key, value) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map(function(name) { return [name, value[name]]; }));
+    }));
+  }
+
   function inspect(options) {
     options = options || {};
     var order = options.order || {}, intakeId = text(options.intakeId), matches = [];
@@ -120,5 +132,7 @@ var IntakeDuplicates = (function () {
       text(decision.signature) === duplicate.duplicateSignature);
   }
 
-  return Object.freeze({ identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted });
+  return Object.freeze({
+    identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision
+  });
 }());

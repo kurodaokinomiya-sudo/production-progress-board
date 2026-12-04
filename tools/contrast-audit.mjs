@@ -26,6 +26,7 @@ const pairs = [
   ["color-focus-outer", "color-accent", 3],
   ["color-section-ink", "color-section-band", 4.5],
   ["color-working-ink", "color-working", 4.5],
+  ["color-polishing-ink", "color-polishing", 4.5],
   ["color-label-ink", "color-label-paper", 4.5],
   ...Array.from({ length: 12 }, (_, index) => ["color-label-ink", `color-label-month-${String(index + 1).padStart(2, "0")}`, 4.5]),
   ["color-label-band-ink", "color-label-band", 4.5],
@@ -50,6 +51,7 @@ const pairs = [
   ["color-dark-focus-outer", "color-dark-accent", 3],
   ["color-dark-section-ink", "color-dark-section-band", 4.5],
   ["color-dark-working-ink", "color-dark-working", 4.5],
+  ["color-dark-polishing-ink", "color-dark-polishing", 4.5],
 ];
 
 const themes = [

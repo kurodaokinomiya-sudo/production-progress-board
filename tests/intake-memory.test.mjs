@@ -25,7 +25,7 @@ function harness(body = text) {
     runAiImport_: input => { calls.ai++; calls.aiInput = copy(input); return [{ parsed: { product: "AI結果", _ai: { document: 1, page: 1, row: "1", evidence: "合成応答", warnings: [] } } }]; },
   });
   const remember = (value, order = value, id = "synthetic-confirmed") => {
-    const result = c.IntakeLearning.remember({ rules, parsed: value, order, intakeId: id });
+    const result = c.IntakeLearning.remember({ rules, parsed: value, order, intakeId: id, updatedAt: "2026-11-01T00:00:00.000Z" });
     rules.splice(0, rules.length, ...result.rules);
     return result;
   };

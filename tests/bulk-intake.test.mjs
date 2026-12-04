@@ -86,6 +86,34 @@ const pending = (id, overrides = {}) => ({
   ...overrides,
 });
 
+test("個別確認の版が異なる候補は、保存と製品補完の前に止める", () => {
+  const candidate = pending("I-1", { updatedAt: "2026-11-30T23:55:00.000Z", parsed: validOrder() });
+  const h = harness({ intakes: [candidate] });
+  const learned = [];
+  h.context.learnIntakeProduct_ = (...args) => { learned.push(args); };
+  const candidateRevision = h.context.IntakeDuplicates.reviewRevision(candidate);
+  const reordered = Object.fromEntries(Object.entries(candidate.parsed).reverse());
+  reordered._duplicateApproval = { action: "add_separate" };
+  assert.equal(h.context.IntakeDuplicates.reviewRevision({ ...candidate, parsed: reordered }), candidateRevision);
+  const input = { intakeId: candidate.id, candidateRevision, order: validOrder({ quantity: 7 }), learnProduct: true };
+
+  h.rows.intakes[0].parsed.quantity = 6;
+  const conflict = h.context.approveIntake(input);
+  assert.equal(conflict.code, "INTAKE_CHANGED");
+  assert.equal(h.calls.locks, 1);
+  assert.equal(h.calls.saves.length, 0);
+  assert.equal(h.calls.statuses.length, 0);
+  assert.equal(learned.length, 0);
+
+  input.candidateRevision = h.context.IntakeDuplicates.reviewRevision(h.rows.intakes[0]);
+  const saved = h.context.approveIntake(input);
+  assert.equal(saved.quantity, 7);
+  assert.equal(learned.length, 1);
+  assert.equal(h.context.approveIntake(input).id, saved.id);
+  assert.equal(h.calls.saves.length, 1);
+  assert.equal(learned.length, 1);
+});
+
 test("複数候補を一度のロックで案件化し、管理用状態を上書きする", () => {
   const h = harness({ intakes: [pending("I-1"), pending("I-2")] });
   const result = h.context.approveIntakes({ items: [

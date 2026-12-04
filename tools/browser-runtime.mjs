@@ -103,7 +103,7 @@ export async function waitForQaReady(page) {
   await page.waitForFunction(() => !document.body.classList.contains("is-starting") && /デモ|ローカル/.test(document.querySelector("#connection-label")?.textContent || ""));
 }
 
-export async function runBrowserQa(name, scenario, { paths = ["/src/index.html", "/dist/Index.html"] } = {}) {
+export async function runBrowserQa(name, scenario, { paths = ["/src/index.html", "/dist/Index.html"], channel } = {}) {
   const output = path.resolve(root, "output/browser-qa", `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
   await mkdir(output, { recursive: true });
   const report = { suite: name, localDemoOnly: true, results: [], output };
@@ -115,7 +115,7 @@ export async function runBrowserQa(name, scenario, { paths = ["/src/index.html",
       if (build.status !== 0) throw new Error(`QA_BUILD_FAILED: ${build.stderr || build.error || build.stdout}`);
     }
     const base = new URL(await qaBaseUrl());
-    browser = await chromium.launch();
+    browser = await chromium.launch({ channel });
     for (const file of paths) {
       const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "ja-JP", timezoneId: "Asia/Tokyo" });
       const label = file.startsWith("/dist/") ? "bundle" : "source";

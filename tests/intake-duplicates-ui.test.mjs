@@ -163,6 +163,23 @@ test("別端末の先行登録はロック内の再照合で検知し、古い�
   assert.equal(h.lockCount, 2);
 });
 
+test("個別確認の送信後に候補が更新されてもロック内で検知する", async () => {
+  const h = harness();
+  const candidate = h.addCandidate();
+  const candidateRevision = h.context.IntakeDuplicates.reviewRevision(candidate);
+  h.beforeLock(() => {
+    const data = h.api.read();
+    data.intake[0].parsed.product = "別端末で修正した品名";
+    h.api.write(data);
+  });
+  const result = await h.api.approveIntake({ ...h.request(candidate, order({ quantity: 3 })), candidateRevision });
+  assert.equal(result.code, "INTAKE_CHANGED");
+  const data = h.api.read();
+  assert.equal(data.jobs.length, 0);
+  assert.equal(data.intake[0].status, "pending");
+  assert.equal(data.intake[0].parsed.product, "別端末で修正した品名");
+});
+
 test("明示した追加注文を一度だけ記録し、通信再試行・二度押しは同じ案件へ戻る", async () => {
   const h = harness();
   h.addJob();

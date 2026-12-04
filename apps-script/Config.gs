@@ -204,6 +204,11 @@ function polishingOutstanding_(polishing) {
   return normalized.sentQuantity - normalized.returnedQuantity;
 }
 
+function attachmentFinishStatus_(status, polishing, shippingStatus) {
+  return status === "not_started" && shippingStatus !== "shipped" &&
+    polishing.returnedQuantity > 0 && polishing.returnedQuantity === polishing.sentQuantity ? "working" : status;
+}
+
 function finalFinishingReady_(job) {
   var quantity = Number(job && job.quantity);
   var polishing = normalizePolishing_(job && job.polishing);

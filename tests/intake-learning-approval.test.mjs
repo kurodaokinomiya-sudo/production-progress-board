@@ -25,7 +25,7 @@ function harness() {
   const sheets = new Map();
   const writes = [];
   const logs = [];
-  const calls = { locks: 0, savedJobs: 0, statusWrites: 0 };
+  const calls = { locks: 0, savedJobs: 0, statusWrites: 0, intakeReads: [] };
   let role = "editor", locked = false, failLearningWrites = 0, failStatusWrites = 0, context;
   const sheet = (name) => {
     if (sheets.has(name)) return sheets.get(name);
@@ -36,7 +36,10 @@ function harness() {
       getLastColumn: () => Math.max(0, ...grid.map((row) => row.length)),
       getRange(row, column, height = 1, width = 1) {
         return {
-          getValues: () => Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => grid[row - 1 + r]?.[column - 1 + c] ?? "")),
+          getValues() {
+            if (name === context.APP.SHEETS.INTAKE) calls.intakeReads.push({ row, column, height, width, locked });
+            return Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => grid[row - 1 + r]?.[column - 1 + c] ?? ""));
+          },
           getDisplayValues: () => Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => String(grid[row - 1 + r]?.[column - 1 + c] ?? ""))),
           setValues(values) {
             if (name === context.APP.SHEETS.LEARNING && row > 1 && failLearningWrites > 0) {
@@ -115,6 +118,63 @@ function harness() {
 function approve(h, candidate, order, options = {}) {
   return h.context.approveIntakes({ items: [h.approveRequest(candidate, order, options)] });
 }
+
+test("一括確認後に数量が2丁から9丁へ変わると、品目を特定して案件と製品補完を作る前に止める", () => {
+  const h = harness();
+  const c = h.context;
+  const first = h.addCandidate("unchanged", baseParsed({ serialNo: "UNCHANGED" }));
+  const second = h.addCandidate("changed", baseParsed({ serialNo: "CHANGED" }));
+  const reviewed = [first, second].map((candidate) => h.approveRequest(candidate,
+    validOrder(candidate.parsed, { category: "鋭匙鉗子" }),
+    { candidateRevision: c.IntakeDuplicates.reviewRevision(candidate), learnProduct: true }));
+
+  // A manual sheet edit need not change updatedAt.
+  const parsedColumn = c.APP.INTAKE_HEADERS.indexOf("parsedJson");
+  const latest = { ...second, parsed: { ...second.parsed, quantity: 9 } };
+  h.tables.get(c.APP.SHEETS.INTAKE)[2][parsedColumn] = JSON.stringify(latest.parsed);
+  const conflict = c.approveIntakes({ items: reviewed });
+  assert.equal(conflict.items.length, 0);
+  assert.deepEqual(Array.from(conflict.errors, ({ intakeId, code }) => [intakeId, code]), [["changed", "INTAKE_CHANGED"]]);
+  assert.equal(h.calls.savedJobs, 0);
+  assert.equal(h.calls.statusWrites, 0);
+  assert.equal(h.learningRules().length, 0);
+  assert.equal(h.logs.length, 0);
+
+  const updated = c.approveIntakes({ items: [reviewed[0], h.approveRequest(latest, validOrder(latest.parsed), {
+    candidateRevision: c.IntakeDuplicates.reviewRevision(latest), learnProduct: true,
+  })] });
+  assert.equal(updated.errors.length, 0);
+  assert.deepEqual(Array.from(updated.items, ({ job }) => job.quantity), [2, 9]);
+  assert.equal(h.calls.savedJobs, 2);
+});
+
+test("履歴を含む150候補のうち50候補を、一度だけ取得したシート行で反映する", () => {
+  const h = harness();
+  const c = h.context;
+  const candidates = c.withDocumentLock_(() => [0, 100].flatMap((start) =>
+    c.appendIntakes_(Array.from({ length: start === 0 ? 100 : 50 }, (_, offset) => {
+      const index = start + offset;
+      return {
+        id: `bulk-${index}`, sourceType: "text", sourceRef: `paste:bulk-${index}`,
+        parsed: baseParsed({ serialNo: `BULK-QA-${index}` }),
+        status: index < 100 ? (index % 2 ? "approved" : "rejected") : "pending",
+      };
+    }))));
+  const requests = candidates.slice(100).map((candidate) => h.approveRequest(candidate, validOrder(candidate.parsed), {
+    candidateRevision: c.IntakeDuplicates.reviewRevision(candidate),
+  }));
+  const result = c.approveIntakes({ items: requests });
+  assert.equal(result.errors.length, 0);
+  assert.equal(result.items.length, 50);
+  assert.deepEqual({
+    reads: h.calls.intakeReads.length,
+    rows: h.calls.intakeReads.reduce((total, read) => total + read.height, 0),
+  }, { reads: 1, rows: 150 });
+  assert.deepEqual(h.calls.intakeReads[0], { row: 2, column: 1, height: 150, width: c.APP.INTAKE_HEADERS.length, locked: true });
+  const statuses = h.tables.get(c.APP.SHEETS.INTAKE).slice(1).map((row) => row[c.APP.INTAKE_HEADERS.indexOf("status")]);
+  assert.equal(statuses.filter((status) => status === "approved").length, 100);
+  assert.equal(statuses.filter((status) => status === "rejected").length, 50);
+});
 
 test("approval learns only opt-in stable corrections and stores no quantity, date, or serial", () => {
   const h = harness();

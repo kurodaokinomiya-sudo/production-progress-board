@@ -10,8 +10,12 @@ function harness() {
   const button = { dataset: {}, setAttribute(name, value) { this[name] = value; } };
   const text = { textContent: "" };
   const note = { textContent: "" };
+  const completedNav = { getAttribute(name) { return this[name]; }, setAttribute(name, value) { this[name] = value; } };
+  const completedBadge = { textContent: "0", hidden: true, parentElement: completedNav };
+  const headerElements = new Map([["#completed-nav-count", completedBadge], ["#polishing-nav-count", {}], ["#connection-label", {}], ["#today-label", {}]]);
   const storage = new Map();
   function query(selector, root) {
+    if (headerElements.has(selector)) return headerElements.get(selector);
     if (selector === "#process-form") return form;
     if (selector === "#process-lifecycle-action") return button;
     if (selector === "#process-lifecycle-note") return note;
@@ -32,10 +36,10 @@ function harness() {
     document: { querySelector: query, querySelectorAll: queryAll },
     window: {}, localStorage: { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
   });
-  vm.runInContext(`${source.slice(0, source.indexOf("async function init()"))}\nglobalThis.ui = { ledgerTotals, ledgerTotalsText, renderLedgerTable, isDone, currentStage, progress, processFormFinishDone, renderProcessLifecycleAction, state, api };`, context);
+  vm.runInContext(`${source.slice(0, source.indexOf("async function init()"))}\nglobalThis.ui = { ledgerTotals, ledgerTotalsText, renderHeader, renderLedgerTable, isDone, currentStage, progress, processFormFinishDone, renderProcessLifecycleAction, state, api };`, context);
   context.delay = async () => {};
   context.ui.state.access = { role: "editor", canEdit: true, canWork: true };
-  return { ui: context.ui, form, button, note, storage };
+  return { ui: context.ui, form, button, note, storage, completedNav, completedBadge };
 }
 
 const stages = (finish = "done") => Object.fromEntries(["welding", "base", "grinding", "heat", "finish"].map((key) => [key, { status: key === "finish" ? finish : "not_started", assignee: "" }]));
@@ -46,6 +50,31 @@ test("ledger totals retain unknown quantities instead of treating them as zero",
   assert.deepEqual({ ...ui.ledgerTotals(jobs) }, { count: 6, quantity: 10, unknownQuantity: 3 });
   assert.equal(ui.ledgerTotalsText(jobs), "6件・10丁（数量未設定 3件）");
   assert.equal(ui.ledgerTotalsText([]), "0件・0丁");
+});
+
+test("完成品リストのバッジは出荷待ちの案件数を履歴の読込や一覧の絞り込みに関係なく表示する", () => {
+  const { ui, completedNav, completedBadge } = harness();
+  const waiting = { id: "ready", quantity: 5, stages: stages(), polishing: { sentQuantity: 5, returnedQuantity: 5 } };
+  const production = { ...waiting, id: "at-vendor", polishing: { sentQuantity: 5, returnedQuantity: 4 } };
+  ui.state.jobs = [waiting, production, { ...waiting, id: "archived", archived: true }];
+  ui.state.jobHistoryReady = false;
+  ui.renderHeader();
+  assert.equal(completedBadge.hidden, false);
+  assert.equal(completedBadge.textContent, "1");
+  assert.equal(completedNav.getAttribute("aria-label"), "完成品リスト 出荷待ち1件");
+
+  ui.state.jobs.push({ ...waiting, id: "shipped", shippingStatus: "shipped" });
+  ui.state.jobHistoryReady = true;
+  ui.state.filters.shipping.query = "対象なし";
+  ui.state.filters.completed.period = "all";
+  ui.renderHeader();
+  assert.equal(completedBadge.textContent, "1");
+
+  waiting.shippingStatus = "shipped";
+  ui.renderHeader();
+  assert.equal(completedBadge.hidden, true);
+  assert.equal(completedBadge.textContent, "0");
+  assert.equal(completedNav.getAttribute("aria-label"), "完成品リスト 出荷待ち0件");
 });
 
 test("category subtotals and final total sum only the supplied visible jobs in both ledger modes", () => {

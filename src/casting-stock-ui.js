@@ -88,6 +88,13 @@
   const noteField = (value = "") => '<label class="field casting-note-field"><span>備考（任意）</span>' +
     '<textarea name="note" maxlength="500" rows="2">' + escape(value) + "</textarea></label>";
 
+  function hasUnsavedNoteEdits(edits, savedNoteFor) {
+    for (const [id, edit] of edits) {
+      if (String(edit.value ?? "").trim() !== String(savedNoteFor(id) ?? "").trim()) return true;
+    }
+    return false;
+  }
+
   function create(options) {
     const doc = root.document;
     const find = (id) => doc.getElementById(id);
@@ -1168,6 +1175,9 @@
 
     return {
       render, refresh, editSnapshot,
+      hasUnsavedNotes() {
+        return hasUnsavedNoteEdits(noteEdits, (id) => notes.get(id)?.note ?? "");
+      },
       clear() {
         generation += 1;
         snapshot = null;
@@ -1194,5 +1204,5 @@
     };
   }
 
-  root.CastingStockUI = { create };
+  root.CastingStockUI = { create, hasUnsavedNoteEdits };
 })(globalThis);

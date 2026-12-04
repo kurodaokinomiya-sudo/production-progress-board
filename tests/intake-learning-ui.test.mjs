@@ -32,7 +32,7 @@ function harness(document = { querySelector() { return null; }, querySelectorAll
     }) }),
   });
   vm.runInContext(`${learningSource}\n${duplicateSource}\n${appSource.slice(0, appSource.indexOf("async function init()"))}
-    globalThis.ui = { state, api, MockApi, intakeLearningFeedback, bulkIntakeDrafts, openBulkIntake, editBulkIntakeField, approveBulkIntake, updateIntakeLearningOptions, handleSelectedFile, uploadImage };`, context);
+    globalThis.ui = { state, api, MockApi, intakeLearningFeedback, intakeDrafts, openBulkIntake, editBulkIntakeField, approveBulkIntake, updateIntakeLearningOptions, handleSelectedFile, uploadImage };`, context);
   context.delay = async () => {};
   return { api: context.ui.api, ui: context.ui, context };
 }
@@ -113,7 +113,7 @@ function intakeDocument() {
 test("reopening bulk intake preserves learning choices and saves corrected product specifications", async () => {
   const { document, element } = intakeDocument();
   const { api, context, ui } = harness(document);
-  const { state, bulkIntakeDrafts } = ui;
+  const { state, intakeDrafts } = ui;
   state.access = { role: "editor" };
   Object.assign(context, {
     renderBulkIntake() {}, updateBulkIntakeSelection() {}, renderAll() {}, switchView() {}, announce() {},
@@ -132,7 +132,7 @@ test("reopening bulk intake preserves learning choices and saves corrected produ
   const note = element("#bulk-intake-learn-note");
   add("INTAKE-A", { _learning: { fields: ["specShape"] } });
   ui.openBulkIntake();
-  const draft = bulkIntakeDrafts.get("INTAKE-A");
+  const draft = intakeDrafts.get("INTAKE-A");
   ui.editBulkIntakeField(draft, "specLength", "22cm");
   ui.editBulkIntakeField(draft, "product", "鋭匙鉗子21cm下向4mm");
   learn.checked = false;

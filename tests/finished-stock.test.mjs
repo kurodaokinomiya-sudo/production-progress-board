@@ -399,6 +399,71 @@ function serverHarness(initialRole = "editor") {
   return { context, grids, lock, state, job: () => context.readJobs_()[0], setRole(value) { role = value; } };
 }
 
+test("catalog curve directions are validated at job save with or without a finished-stock plan", () => {
+  const h = serverHarness();
+  const pairs = [
+    ["26011", "弱弯上", "弱弯下"], ["26012", "弱弯下", "弱弯上"],
+    ["26021", "強弯上", "強弯下"], ["26022", "強弯下", "強弯上"],
+  ];
+  for (const [productCode, expected, opposite] of pairs) {
+    for (const stockPlannedQuantity of [0, 4]) {
+      const fields = { customer: "検証受注", quantity: 4, productCode, stockPlannedQuantity };
+      const product = `Tezoe スタンツェ ${expected}`;
+      assert.throws(() => h.context.saveJob({ ...fields, product: `Tezoe スタンツェ ${opposite}` }), /製品番号と刃向き/);
+      assert.throws(() => h.context.saveJob({ ...fields, product, specShape: opposite }), /製品番号と刃向き/);
+      const saved = h.context.saveJob({ ...fields, product });
+      assert.equal(saved.productCode, productCode);
+      assert.equal(h.context.FinishedStock.productFor(saved).id, productCode);
+    }
+  }
+  assert.equal(h.context.readJobs_().length, 1 + pairs.length * 2);
+});
+
+test("an existing receipt for a reversed blade direction remains visible and cancellable", () => {
+  const h = serverHarness();
+  const job = { ...h.job(), product: "Tezoe スタンツェ 弱弯下", productCode: "26011", specShape: "弱弯", bladeWidth: "", stockPlannedQuantity: 4 };
+  h.grids.get(h.context.APP.SHEETS.JOBS)[1] = h.context.jobToRow_(job);
+  const receipt = {
+    id: "old-curve-receipt", requestId: "old-curve-request", requestHash: "e".repeat(64), action: "receive", at,
+    date: "2026-10-19", product: job.product, productId: "26011", jobId: job.id, jobVersion: job.version,
+    productionDate: "2026-10-18", producers: ["豊"], quantity: 4,
+  };
+  const ledger = [...h.context.FINISHED_STOCK_HEADERS_];
+  h.grids.set(h.context.APP.SHEETS.FINISHED_STOCK, [ledger, [receipt.id, receipt.requestId, receipt.action, receipt.date, JSON.stringify(receipt)]]);
+  const before = h.context.getFinishedStock();
+  assert.equal(before.products.find(row => row.id === "26011").stockQuantity, 4);
+  assert.equal(before.history[0].product, job.product);
+  assert.equal(before.history[0].productId, "26011");
+  assert.match(before.issues[0].message, /製品番号と刃向き/);
+  assert.throws(() => h.context.receiveFinishedStock({
+    expectedVersion: before.version, requestId: "new-curve-receipt", jobId: job.id, jobVersion: job.version,
+    date: "2026-10-20", productionDate: receipt.productionDate, producers: receipt.producers, quantity: 1,
+  }), /製品番号と刃向き/);
+  assert.throws(() => h.context.saveJob({ ...job, productCode: "26012" }), /在庫受領済み/);
+  const reversed = h.context.reverseFinishedStock({
+    expectedVersion: before.version, requestId: "cancel-curve-receipt", eventId: receipt.id, date: "2026-10-20", note: "刃向き訂正",
+  });
+  assert.equal(reversed.products.find(row => row.id === "26011").stockQuantity, 0);
+  assert.equal(reversed.history[0].eventId, receipt.id);
+  assert.deepEqual(copy(reversed.history[1]), copy(before.history[0]));
+  assert.equal(h.context.saveJob({ ...job, productCode: "26012" }).productCode, "26012");
+});
+
+test("existing stock fulfillment is reconciled from its recorded shipment despite legacy curve spelling", () => {
+  const job = productJob({ product: "Tezoe スタンツェ 弱弯上", productCode: "26011", specShape: "", bladeWidth: "", quantity: 0, stockPlannedQuantity: 0 });
+  const h = pureHarness([job]);
+  h.mutate("opening", h.input({ productId: "26011", quantity: 4, date: "2026-10-19", note: "棚卸" }));
+  h.mutate("schedule", h.input({ jobId: job.id, jobVersion: job.version, orderQuantity: 4, stockQuantity: 4, shipmentMode: "split" }));
+  const shipped = h.mutate("ship", h.input({ productId: "26011", orderJobId: job.id, jobVersion: job.version, quantity: 4, date: "2026-10-20", purpose: "sale" }));
+  job.product = "Tezoe スタンツェ 弱弯下";
+  assert.equal(h.stock.fulfillment(job, h.events), null);
+  job.shippingStatus = "shipped";
+  job.completionKind = "stock_fulfillment";
+  assert.equal(h.stock.fulfillment(job, h.events).shippedQuantity, 4);
+  h.mutate("reverse", h.input({ eventId: shipped.event.id, date: "2026-10-20", note: "刃向き訂正" }));
+  assert.equal(h.stock.fulfillment(job, h.events), null);
+});
+
 test("server RPCs require editor access, lock ledger writes, and retain job stock plan through worker process save", () => {
   const h = serverHarness("editor"), stock = h.context.getFinishedStock();
   assert.equal(stock.products[0].stockQuantity, 0);

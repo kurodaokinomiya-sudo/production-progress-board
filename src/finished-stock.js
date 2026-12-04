@@ -59,7 +59,7 @@ var FinishedStock = (function () {
           ["productCode", "product", "specLength", "specShape", "bladeWidth"].some(function (field) { return typeof definition[field] !== "string"; })) fail("Tezoe製品の登録履歴が不正です。");
       // Earlier versions accepted contradictory numbers on custom products.
       // Keep the recorded identity for display and reversal.
-      var product = productFor(definition, true);
+      var product = productFor(definition, { historicalDefinition: true });
       if (!product || !product.custom || product.id !== event.productId) fail("在庫履歴の製品と登録仕様が一致しません。");
       if (!byId[product.id]) { products.push(product); byId[product.id] = product; }
     });
@@ -84,31 +84,40 @@ var FinishedStock = (function () {
     }
     return "";
   }
-  function productFor(job, historicalDefinition) {
+  function catalogEntry(code, product) {
+    if (/特注|試作|custom|special/i.test(product)) return null;
+    return CATALOG.find(function (entry) { return entry.code === code; });
+  }
+  function productSpec(job, product) {
+    return (text(job.specShape) + " " + product).normalize("NFKC");
+  }
+  function validateCatalogDirection(entry, spec, recordedCompletion) {
+    var directionUp = /上向|直\s*上/.test(spec) || !recordedCompletion && /[弱強][弯湾彎曲][\s・/、,-]*上/.test(spec);
+    var directionDown = /下向|直\s*下/.test(spec) || !recordedCompletion && /[弱強][弯湾彎曲][\s・/、,-]*下/.test(spec);
+    var expectedUp = entry.shape.indexOf("上向") >= 0;
+    if (directionUp && !expectedUp || directionDown && expectedUp) fail("製品番号と刃向きが一致しません。");
+  }
+  function productFor(job, options) {
     job = job || {};
+    options = options || {};
     var code = text(job.productCode).normalize("NFKC").toUpperCase();
     var product = text(job.product).normalize("NFKC");
     if (!isTezoe(job)) return null;
-    var entry = CATALOG.find(function (item) { return item.code === code; });
-    var custom = !entry || /特注|試作|custom|special/i.test(product);
+    var entry = catalogEntry(code, product);
     var issue = productNumberIssue(code, product);
-    if (issue && !(historicalDefinition === true && custom)) fail(issue);
-    if (custom) {
+    if (issue && !(options.historicalDefinition && !entry)) fail(issue);
+    if (!entry) {
       var identity = customProduct(job);
       if (issue) identity.identityIssue = issue;
       return identity;
     }
     if (entry.family === "ケリソン" && !/ケリソン|kerrison/i.test(product) || entry.family === "スタンツェ" && /ケリソン|kerrison/i.test(product)) fail("製品番号とTezoe製品名の種類が一致しません。");
-    var spec = (text(job.specShape) + " " + product).normalize("NFKC").toLowerCase();
+    var spec = productSpec(job, product);
     var expected = entry.code === "26011" || entry.code === "26012" ? /弱[弯湾彎曲]/ : entry.code === "26021" || entry.code === "26022" ? /強[弯湾彎曲]/ : /直/;
     var curveKinds = [/直/, /弱[弯湾彎曲]/, /強[弯湾彎曲]/].filter(function (pattern) { return pattern.test(spec); }).length;
-    var directionUp = /上向|直\s*上/.test(spec), directionDown = /下向|直\s*下/.test(spec);
-    var directional = directionUp ? "up" : directionDown ? "down" : "";
-    if (directionUp && directionDown) fail("製品番号と刃向きが一致しません。");
-    var expectedDirection = /(?:26001|26011|26021|35002)/.test(entry.code) ? "up" : "down";
+    validateCatalogDirection(entry, spec, options.recordedCompletion);
     var hasShape = /(?:直|弱[弯湾彎曲]|強[弯湾彎曲])/.test(spec);
     if (hasShape && (!expected.test(spec) || curveKinds > 1)) fail("製品番号と型が一致しません。");
-    if (directional && directional !== expectedDirection) fail("製品番号と刃向きが一致しません。");
     var angles = spec.match(/(\d+)\s*°/g) || [];
     if (entry.code === "35002" && angles.some(function (angle) { return angle.replace(/\s|°/g, "") !== "35"; })) fail("製品番号と角度が一致しません。");
     var width = text(job.bladeWidth).normalize("NFKC");
@@ -238,7 +247,10 @@ var FinishedStock = (function () {
     try {
       if (!job || !text(job.id) || job.archived || FinishedStockOrders.isStockOnly(job)) return null;
       if (quantity(job.quantity) !== 0 || quantity(job.stockPlannedQuantity) !== 0) return null;
-      var product = productFor(job);
+      // Completed stock-only jobs were recorded using the former direction parser.
+      // Keep rechecking their recorded quantities and any later reversals.
+      var recordedCompletion = job.shippingStatus === "shipped" && job.completionKind === "stock_fulfillment";
+      var product = productFor(job, { recordedCompletion: recordedCompletion });
       if (!product) return null;
       var polishing = job.polishing || {};
       var sent = polishing.sentQuantity === undefined ? 0 : quantity(polishing.sentQuantity);
@@ -318,8 +330,11 @@ var FinishedStock = (function () {
     state.lots.forEach(function (lot) { if (jobId && lot.jobId === jobId) received += lot.quantity; });
     var newProduct = quantity ? productFor(job) : null;
     if (!quantity && isTezoe(job)) {
-      var issue = productNumberIssue(text(job.productCode).normalize("NFKC").toUpperCase(), text(job.product).normalize("NFKC"));
+      var code = text(job.productCode).normalize("NFKC").toUpperCase(), product = text(job.product).normalize("NFKC");
+      var issue = productNumberIssue(code, product);
       if (issue) fail(issue);
+      var entry = catalogEntry(code, product);
+      if (entry) validateCatalogDirection(entry, productSpec(job, product));
     }
     if (quantity && !newProduct) fail("在庫製造計画には対応するTezoe製品番号と品名が必要です。");
     if (received > quantity) fail("在庫として受領済みの数量より在庫予定数量を少なくできません。");

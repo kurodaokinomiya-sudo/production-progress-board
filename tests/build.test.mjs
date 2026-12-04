@@ -73,7 +73,8 @@ test("今月完了と工程専用ダイアログのボタン担当選択を表�
   assert.match(html, /id="process-stage-editor"/);
   assert.match(script, /data-action="open-process"/);
   assert.match(script, /data-action="edit-order"/);
-  assert.match(script, /isInCurrentMonth\(job\.completedAt\)/);
+  assert.match(html, /id="metric-done-quantity"/);
+  assert.match(script, /renderMetrics\(shipmentMonths\.at\(-1\)\)/);
   assert.match(script, /const ASSIGNEES = \["豊", "幹", "望", "鈴", "河", "誠", "小", "保", "大", "順"\]/);
   assert.doesNotMatch(script, /class="assignee-trigger"/);
   assert.match(html, /id="process-all-target"/);
@@ -210,7 +211,7 @@ test("大分類・連番などをPCとタブレットで同じ操作から並び
   }
   assert.match(script, /renderSortState/);
   assert.match(script, /aria-sort/);
-  assert.match(script, /class="category-chip"/);
+  assert.match(script, /class="ledger-category-heading"/);
 });
 
 test("最大9件の製品ラベルを152mm×32mmでA4縦へ一括印刷できる", () => {
@@ -234,7 +235,7 @@ test("取込承認後の印刷待ち・印刷済み確認・ラベル変更時�
   assert.match(config, /"labelPrintStatus", "labelPrintedAt"/);
   assert.match(repository, /order\.labelPrintStatus = "waiting"/);
   assert.match(repository, /function markLabelsPrinted\(input\)/);
-  assert.match(repository, /job\.labelPrintStatus = "printed"/);
+  assert.match(repository, /var fields = \{ labelPrintStatus: "printed", labelPrintedAt:/);
   assert.match(repository, /existing\.labelPrintStatus === "printed" && next\.labelPrintStatus !== "not_required" && labelContentChanged_/);
   assert.match(repository, /next\.labelPrintStatus = "reprint"/);
   assert.match(importer, /migratedJob\.labelPrintStatus = "not_required"/);
@@ -243,7 +244,7 @@ test("取込承認後の印刷待ち・印刷済み確認・ラベル変更時�
   assert.match(html, /id="label-print-result"/);
   assert.match(html, /印刷済みにする/);
   assert.match(script, /state\.labelPrintSelection = new Set\(labelQueueJobs\(\)\.slice\(0, LABEL_PRINT_LIMIT\)/);
-  assert.match(script, /api\.markLabelsPrinted\(\{ jobs \}\)/);
+  assert.match(script, /api\.markLabelsPrinted\(\{ jobs, requestId \}\)/);
   assert.match(script, /state\.labelPrintConfirmationVisible/);
 });
 
@@ -251,7 +252,7 @@ test("自動補完値だけを品名変更時に更新し、ダイアログと�
   assert.match(script, /dataset\.autoFilled === "true"/);
   assert.match(script, /field\.dataset\.autoFilled = "true"/);
   assert.match(script, /value\[name\] === productInference\[name\]/);
-  assert.match(script, /value === productInference\[name\]/);
+  assert.match(script, /draft\.autoFields\.has\(name\)/);
   assert.match(script, /delete event\.target\.dataset\.autoFilled/);
   assert.match(script, /dialog\._returnFocus = document\.activeElement/);
   assert.match(script, /addEventListener\("cancel", \(event\) => \{\s*event.preventDefault\(\);\s*closeDialog\(dialog\);/);

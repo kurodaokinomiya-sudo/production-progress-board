@@ -89,6 +89,33 @@ var FinishedStockOrders = (function () {
     });
     return { reversed: reversed, shipped: shipped };
   }
+  function customerManufacturingQuantity(job) {
+    if (isStockOnly(job)) return 0;
+    if (!text(job.quantity) || !isValidQuantity(job.quantity, false)) return null;
+    if (text(job.stockPlannedQuantity) && !isValidQuantity(job.stockPlannedQuantity, false)) return null;
+    var replenishment = text(job.stockPlannedQuantity) ? Number(job.stockPlannedQuantity) : 0;
+    var total = Number(job.quantity);
+    return replenishment <= total ? total - replenishment : null;
+  }
+  function withCompletedShipmentQuantities(jobs, events) {
+    // Break ties between older, date-only schedules in favor of the last appended event.
+    var schedules = newestSchedules(events.slice().reverse(), false), shipments;
+    return jobs.map(function (job) {
+      if (job.archived || job.shippingStatus !== "shipped" || isStockOnly(job)) return job;
+      var jobId = text(job.id), schedule = schedules[jobId], total;
+      if (job.completionKind === "stock_fulfillment") {
+        if (!shipments) shipments = historyState(events).shipped;
+        total = shipments[jobId];
+        if (schedule && schedule.orderQuantity !== undefined && Number(schedule.orderQuantity) !== total) total = null;
+      } else {
+        // The recorded customer order includes both the earlier stock delivery and completed manufactured units.
+        if (!schedule || schedule.orderQuantity === undefined) return job;
+        total = schedule.orderQuantity;
+      }
+      var quantity = text(total) && isValidQuantity(total, false) ? Number(total) : null;
+      return Object.assign({}, job, { customerShipmentQuantity: quantity });
+    });
+  }
   function stableLots(snapshot) {
     return (snapshot && snapshot.lots || []).map(function (lot, index) {
       return { lot: lot, index: index, remaining: quantity(lot && lot.remainingQuantity) };
@@ -154,7 +181,7 @@ var FinishedStockOrders = (function () {
         return;
       }
       var shipped = movement.shipped[text(job.id)] || 0;
-      var currentCustomerQuantity = Math.max(0, number(job.quantity) - number(job.stockPlannedQuantity));
+      var currentCustomerQuantity = customerManufacturingQuantity(job) ?? 0;
       var ordered = schedule && schedule.orderQuantity !== undefined ? quantity(schedule.orderQuantity) : quantity(currentCustomerQuantity);
       if (shipped > ordered) issues.push(issueRow(job, code, productName, "出荷済み数量が注文数量を超えています。"));
       var remaining = Math.max(0, ordered - shipped);
@@ -163,7 +190,7 @@ var FinishedStockOrders = (function () {
       var row = {
         job: job, productId: pid, schedule: schedule, quantity: ordered, remainingQuantity: remaining,
         shippedQuantity: shipped, stockTargetQuantity: stockTarget,
-        orderProductionQuantity: Math.max(0, number(job.quantity) - number(job.stockPlannedQuantity)),
+        orderProductionQuantity: currentCustomerQuantity,
         finishReady: finishReady(job),
         shipDate: schedule ? date(schedule.shipDate) : "",
         shipmentMode: schedule ? text(schedule.shipmentMode) : "",
@@ -296,5 +323,6 @@ var FinishedStockOrders = (function () {
     return { incomingQuantity: incoming, outgoingQuantity: outgoing, quantity: projected, undatedOrderQuantity: undated, futureReservedQuantity: futureReserved, availableQuantity: projected - futureReserved };
   }
 
-  return { project: project, forecast: forecast, isStockOnly: isStockOnly, isShipmentSchedule: isShipmentSchedule, plannedQuantity: plannedQuantity };
+  return { project: project, forecast: forecast, isStockOnly: isStockOnly, isShipmentSchedule: isShipmentSchedule, plannedQuantity: plannedQuantity,
+    customerManufacturingQuantity: customerManufacturingQuantity, withCompletedShipmentQuantities: withCompletedShipmentQuantities };
 }());

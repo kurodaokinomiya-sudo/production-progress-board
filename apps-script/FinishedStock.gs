@@ -18,6 +18,22 @@ function readFinishedStockEventsIfPresent_() {
   });
 }
 
+function jobsWithCompletedShipmentQuantities_(jobs, stockEvents) {
+  if (typeof FinishedStock === "undefined" || typeof FinishedStockOrders === "undefined") return jobs;
+  function needsHistory(job) {
+    return !job.archived && job.shippingStatus === "shipped" && !FinishedStockOrders.isStockOnly(job) &&
+      (job.completionKind === "stock_fulfillment" || FinishedStock.needsJobValidation(job));
+  }
+  if (!jobs.some(needsHistory)) return jobs;
+  var events;
+  try { events = stockEvents || readFinishedStockEventsIfPresent_(); }
+  catch (error) {
+    // Keep the jobs available if the stock history cannot be read.
+    return jobs.map(function(job) { return needsHistory(job) ? Object.assign({}, job, { customerShipmentQuantity: null }) : job; });
+  }
+  return FinishedStockOrders.withCompletedShipmentQuantities(jobs, events);
+}
+
 function appendFinishedStockEvent_(event) {
   var sheet = ensureFinishedStockSheet_();
   sheet.getRange(sheet.getLastRow() + 1, 1, 1, FINISHED_STOCK_HEADERS_.length).setValues(sheetValues_([[

@@ -11,7 +11,7 @@ const results = () => [1, 2, 3].map(row => ({ itemNumber: row, parsed: {
 const envelope = { receivedAt: "2026-10-23T00:00:00.000Z", sender: "fixture@example.invalid", subject: "=合成注文" };
 
 async function harness() {
-  const h = await sheetsFixture(["src/intake-learning.js", "apps-script/IntakeLearning.gs", "apps-script/Import.gs", "apps-script/AiImport.gs"]), c = h.context;
+  const h = await sheetsFixture(["src/intake-learning.js", "src/intake-duplicates.js", "apps-script/IntakeLearning.gs", "apps-script/Import.gs", "apps-script/AiImport.gs"]), c = h.context;
   c.Utilities.DigestAlgorithm = { SHA_256: "sha256" };
   c.Utilities.Charset = { UTF_8: "utf8" };
   c.Utilities.computeDigest = (_algorithm, value) => [...createHash("sha256").update(value).digest()];
@@ -173,6 +173,58 @@ test("legacy intake reads only messages returned by the active Gmail query, acro
   assert.deepEqual(Array.from(h.rows(), row => row.sourceRef), ["gmail:older-order", "gmail:newer-order"]);
   assert.equal(c.scanOrderEmails({ query, maxThreads: 1 }).skipped, 2);
   assert.deepEqual(h.reads, ["older-order", "newer-order"]);
+});
+
+test("legacy Gmail search skips an approved message even when its saved job references the candidate ID", async () => {
+  const h = await harness(), c = h.context;
+  h.messages = [h.message("confirmed-mail", "得意先: 合成テスト\n品名: ケリソン18cm上向3mm\n数量: 7\n納期: 2027-01-10")];
+  assert.equal(c.scanOrderEmails({ engine: "legacy" }).added, 1);
+  const candidate = h.rows()[0];
+  const job = c.approveIntake({ intakeId: candidate.id, order: candidate.parsed });
+  assert.equal(job.sourceRef, candidate.id);
+  assert.equal(h.rows()[0].status, "approved");
+
+  const report = c.scanOrderEmails({ engine: "legacy" });
+  assert.equal(report.added, 0);
+  assert.equal(report.skipped, 1);
+  assert.deepEqual(h.reads, ["confirmed-mail"]);
+  assert.equal(h.rows().length, 1);
+});
+
+test("legacy Gmail skips approved line references under the lock and still imports the unread line", async () => {
+  const h = await harness(), c = h.context;
+  const text = [
+    "発注致します。 株式会社合成テスト",
+    "TC_26_9001",
+    "1 _ A10-1 ケリソンパンチ18cm上向1mm 2027-01-10 2 丁",
+    "2 _ A20-1 ケリソンパンチ18cm上向2mm 2027-01-10 4 丁",
+    "3 _ A30-1 ケリソンパンチ18cm上向3mm 2027-01-10 6 丁",
+  ].join("\n");
+  h.messages = [h.message("line-mail", text)];
+  const first = c.withDocumentLock_(() => c.appendIntake_({
+    sourceType: "email", sourceRef: "gmail:line-mail:item:1", parsed: c.parseOrderItems_(text, {})[0].parsed,
+  }));
+  c.approveIntake({ intakeId: first.id, order: first.parsed });
+  const append = c.appendIntakeIfNew_;
+  const attempted = [];
+  c.appendIntakeIfNew_ = (item) => {
+    attempted.push(item.sourceRef);
+    if (item.sourceRef === "gmail:line-mail:item:2") {
+      const concurrent = c.withDocumentLock_(() => c.appendIntake_(item));
+      c.approveIntake({ intakeId: concurrent.id, order: concurrent.parsed });
+    }
+    return append(item);
+  };
+
+  const report = c.scanOrderEmails({ engine: "legacy" });
+  assert.equal(report.added, 1);
+  assert.equal(report.skipped, 2);
+  assert.deepEqual(attempted, ["gmail:line-mail:item:2", "gmail:line-mail:item:3"]);
+  assert.deepEqual(Array.from(h.rows(), row => [row.sourceRef, row.status, row.parsed.quantity]), [
+    ["gmail:line-mail:item:1", "approved", 2],
+    ["gmail:line-mail:item:2", "approved", 4],
+    ["gmail:line-mail:item:3", "pending", 6],
+  ]);
 });
 
 test("all Gmail scan modes require a query and leave the queue empty when there are no matching messages", async () => {

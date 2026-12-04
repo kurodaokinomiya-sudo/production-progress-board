@@ -56,22 +56,22 @@ form + form {
   border-top: var(--rule-thin) solid var(--color-rule);
 }
 
-.access-label {
-  display: block;
-  margin-bottom: var(--space-xs);
-  font-weight: 600;
-}
-
 .access-field-row {
   display: flex;
   gap: var(--space-xs);
   align-items: stretch;
 }
 
-.access-field-row input {
+.access-field {
+  position: relative;
   flex: 1 1 auto;
-  width: 1%;
   min-width: 0;
+}
+
+.access-field input {
+  display: block;
+  width: 100%;
+  height: 100%;
   min-height: 2.875rem;
   padding: 0.625rem var(--space-sm);
   border: var(--rule-thin) solid var(--color-rule-strong);
@@ -80,6 +80,27 @@ form + form {
   color: var(--color-ink);
   font: inherit;
 }
+
+.access-label {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: calc(var(--space-sm) - 0.2rem);
+  padding-inline: 0.2rem;
+  background: var(--color-surface);
+  color: var(--color-neutral);
+  font-weight: 600;
+  line-height: 1.2;
+  transform: translateY(calc(1.4375rem - 50%));
+  transform-origin: left center;
+  transition: transform 200ms var(--ease-out);
+}
+
+.access-field input:is(:focus, :not(:placeholder-shown)) + .access-label {
+  transform: translateY(-50%) scale(0.8);
+}
+
+.access-field input[aria-invalid="true"] { border-color: var(--color-danger); }
+.access-field input[aria-invalid="true"] + .access-label { color: var(--color-danger); }
 
 #code { font-variant-numeric: tabular-nums; }
 
@@ -93,6 +114,7 @@ form + form {
   min-height: 2.875rem;
   align-items: center;
   justify-content: center;
+  gap: var(--space-xs);
   padding: 0.625rem var(--space-sm);
   border: var(--rule-thin) solid transparent;
   border-radius: var(--radius-input);
@@ -102,7 +124,8 @@ form + form {
   text-align: center;
   text-decoration: none;
   cursor: pointer;
-  transition: background var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+  touch-action: manipulation;
+  transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), transform 100ms var(--ease-out);
 }
 
 .button-primary { background: var(--color-accent); color: var(--color-accent-ink); }
@@ -110,6 +133,34 @@ form + form {
 .button-secondary { border-color: var(--color-rule-strong); background: var(--color-paper); color: var(--color-ink); }
 .button-secondary:hover:not(:disabled) { background: var(--color-paper-2); }
 .button:disabled { opacity: 0.62; cursor: wait; }
+
+:is(.button[aria-busy="true"], .access-status[data-tone="loading"])::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 1em;
+  height: 1em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+
+.access-status[data-tone="loading"]::before {
+  margin-inline-end: var(--space-xs);
+  vertical-align: -0.12em;
+}
+
+#request-code[data-state="accepted"] {
+  position: relative;
+  color: transparent;
+  opacity: 1;
+}
+
+#request-code[data-state="accepted"]::after {
+  content: attr(data-accepted-label);
+  position: absolute;
+  color: var(--color-success);
+}
 
 .access-help {
   margin: var(--space-xs) 0 0;
@@ -127,6 +178,50 @@ form + form {
 
 .access-status[data-tone="error"] { color: var(--color-danger); }
 .access-status[data-tone="success"] { color: var(--color-success); }
+.access-toast {
+  position: fixed;
+  inset-block-start: max(var(--space-md), env(safe-area-inset-top));
+  inset-inline-end: var(--space-md);
+  z-index: var(--z-toast);
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  width: min(calc(100% - var(--space-md) * 2), 24rem);
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-sm);
+  color: var(--color-inverse-ink);
+  background: var(--color-inverse-surface);
+  box-shadow: 0 var(--space-xs) var(--space-lg) var(--color-shadow);
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.access-toast[data-tone="error"] {
+  color: var(--color-accent-ink);
+  background: var(--color-danger);
+}
+
+.access-check {
+  position: relative;
+  flex: 0 0 0.9em;
+  height: 0.55em;
+  transform: rotate(-45deg);
+}
+
+.access-toast[data-tone="error"] .access-check { display: none; }
+
+.access-check::before, .access-check::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-end: 0;
+  background: currentColor;
+  border-radius: 1px;
+}
+
+.access-check::before { width: 2px; height: 100%; transform-origin: top; }
+.access-check::after { width: 100%; height: 2px; transform-origin: left; }
+
 .open-app { width: 100%; margin-top: var(--space-sm); }
 [hidden] { display: none !important; }
 
@@ -135,6 +230,19 @@ form + form {
   .access-field-row input { width: 100%; }
   .access-field-row .button { width: 100%; }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .button:active:not(:disabled) { transform: scale(0.97); }
+  :is(.button[aria-busy="true"], .access-status[data-tone="loading"])::before { animation: access-spin 900ms linear infinite; }
+  .access-toast { animation: access-toast-in 160ms var(--ease-out); }
+  .access-check::before { animation: access-check-vertical 100ms ease-out both; }
+  .access-check::after { animation: access-check-horizontal 200ms 100ms ease-out both; }
+}
+
+@keyframes access-spin { to { transform: rotate(360deg); } }
+@keyframes access-toast-in { from { opacity: 0; transform: translateY(-0.25rem); } }
+@keyframes access-check-vertical { from { transform: scaleY(0); } }
+@keyframes access-check-horizontal { from { transform: scaleX(0); } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }

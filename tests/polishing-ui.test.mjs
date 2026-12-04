@@ -91,6 +91,45 @@ test("研ボタンは確認画面なしで押した日に全数を発送し、�
   assert.match(ui.polishingSentDateMarkup(saved), />9\/28<\/time>/);
 });
 
+test("発送を押し忘れた案件は詳細から実際の発送日と数量で新規記録できる", async () => {
+  const h = harness();
+  const { ui, context, elements, storage } = h;
+  const seed = job("missed-send", { polishing: { sentQuantity: 0, returnedQuantity: 0, history: [] } });
+  ui.state.jobs = [seed];
+  storage.set("production-board-demo-v2", JSON.stringify({ jobs: [seed], intake: [], settings: {} }));
+  const form = cancellationForm(h);
+  context.openLedgerDetails(seed);
+  assert.match(elements.get("#ledger-detail-body").innerHTML, /data-action="record-polishing-send"/);
+  ui.openPolishingDialog(seed.id, "send");
+  assert.equal(elements.get("#ledger-detail-dialog").open, false);
+  assert.equal(form.elements.date.value, "");
+  assert.equal(form.elements.quantity.type, "number");
+  assert.equal(form.elements.quantity.max, "5");
+  assert.equal(elements.get("#polishing-quantity-field").hidden, false);
+  form.elements.date.value = "2026-09-28";
+  form.elements.quantity.value = "3";
+  await ui.savePolishingForm({ preventDefault() {}, currentTarget: form });
+  const [saved] = ui.api.read().jobs;
+  assert.equal(saved.polishing.sentQuantity, 3);
+  assert.equal(saved.polishing.returnedQuantity, 0);
+  assert.equal(saved.polishing.history.length, 1);
+  assert.equal(saved.polishing.history[0].requestedDate, "2026-09-28");
+  assert.equal(saved.polishing.history[0].quantity, 3);
+  assert.equal(saved.labelPrintStatus, seed.labelPrintStatus);
+  assert.equal(saved.shippingStatus, seed.shippingStatus);
+  assert.equal(context.lastToast.options.action.label, "研磨管理表を開く");
+
+  context.openLedgerDetails({ ...saved, shippingStatus: "shipped" });
+  assert.doesNotMatch(elements.get("#ledger-detail-body").innerHTML, /data-action="record-polishing-send"/);
+  for (const role of ["worker", "viewer"]) {
+    ui.state.access = { role, canEdit: false };
+    context.openLedgerDetails(saved);
+    assert.doesNotMatch(elements.get("#ledger-detail-body").innerHTML, /data-action="record-polishing-send"/);
+    ui.openPolishingDialog(seed.id, "send");
+    assert.equal(elements.get("#polishing-dialog").open, false);
+  }
+});
+
 test("選択した複数案件の戻り日を一括で保存し、その月の研磨代に反映する", async () => {
   const h = harness(), {ui,storage} = h;
   h.context.delay = async () => {};
@@ -182,6 +221,8 @@ test("発送取り消しは数量入力なしで研磨屋にある全数を取�
     const form = cancellationForm(h);
     ui.openPolishingDialog(seed.id, "cancel");
     assert.equal(Number(form.elements.quantity.value), 5 - returned);
+    assert.equal(form.elements.quantity.type, "hidden");
+    assert.equal(h.elements.get("#polishing-quantity-field").hidden, true);
     assert.equal(h.elements.get("#polishing-dialog-title").textContent, "発送を取り消す");
     assert.match(h.elements.get("#polishing-action-summary").textContent, /全数/);
     await ui.savePolishingForm({ preventDefault() {}, currentTarget: form });

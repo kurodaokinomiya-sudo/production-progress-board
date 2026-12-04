@@ -19,6 +19,22 @@
   </head>
   <body class="is-ledger-view is-starting">
     <section class="startup-loading" id="startup-loading" aria-labelledby="startup-title" aria-busy="true">
+      <div class="startup-skeleton" aria-hidden="true">
+        <div class="startup-skeleton-header"><span></span><span></span><span></span><span></span></div>
+        <div class="startup-skeleton-tools"><span></span><span></span><span></span><span></span><span></span></div>
+        <div class="startup-skeleton-list">
+          <div class="startup-skeleton-heading"></div>
+          <div class="startup-skeleton-table">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+          <div class="startup-skeleton-heading"></div>
+          <div class="startup-skeleton-table">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+      </div>
       <div class="startup-card" role="status" aria-live="polite">
         <span class="activity-spinner" aria-hidden="true"></span>
         <p class="brand-name" translate="no">HAKOBI｜生産工程管理</p>
@@ -66,7 +82,7 @@
           </button>
           <button class="nav-item" type="button" data-view="completed">
             <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>完成品リスト</span>
-            <span class="nav-count nav-count-neutral" id="completed-nav-count" hidden>0</span>
+            <span class="nav-count nav-count-neutral" id="completed-nav-count" title="出荷待ち件数" aria-hidden="true" hidden>0</span>
           </button>
           <button class="nav-item" type="button" data-view="distribution">
             <svg aria-hidden="true"><use href="#icon-print"></use></svg><span>担当・配布表</span>
@@ -117,10 +133,10 @@
             <div><p>納期注意</p><strong id="metric-due">—</strong><span>件</span></div>
             <small>製作中・期限超過～あと2日</small>
           </button>
-          <button class="summary-item summary-item-success summary-item-action" type="button" data-action="show-current-completed" aria-label="今月完了した案件を見る">
+          <button class="summary-item summary-item-success summary-item-action" type="button" data-action="show-current-completed" aria-label="今月完了した案件を見る" aria-describedby="metric-done metric-done-unit metric-done-quantity">
             <div class="summary-icon"><svg aria-hidden="true"><use href="#icon-check"></use></svg></div>
-            <div><p>今月完了</p><strong id="metric-done">—</strong><span>件</span></div>
-            <small>今月、出荷完了した案件</small>
+            <div><p>今月完了</p><strong id="metric-done">—</strong><span id="metric-done-unit">件</span></div>
+            <small id="metric-done-quantity" class="summary-shipment-quantity">—丁</small>
           </button>
           <button class="summary-item summary-item-neutral summary-item-action" type="button" data-action="show-shipping-orders" aria-label="出荷待ちの案件を見る">
             <div class="summary-icon"><svg aria-hidden="true"><use href="#icon-package"></use></svg></div>
@@ -155,7 +171,7 @@
           </section>
           <section class="panel production-chart shipment-chart" aria-labelledby="shipment-chart-title">
             <header class="chart-heading">
-              <h2 id="shipment-chart-title">月別の出荷完了件数</h2>
+              <h2 id="shipment-chart-title">月別の出荷完了</h2>
               <p>直近6か月・今月は今日まで。在庫からの受注履行を含む</p>
             </header>
             <div id="dashboard-shipments"></div>
@@ -210,7 +226,7 @@
                 <option value="serial">月→連番順</option>
               </select>
             </label>
-            <label class="distribution-completed-option"><input id="distribution-include-shipped" type="checkbox">出荷完了を含める</label>
+            <label class="distribution-completed-option display-switch"><input id="distribution-include-shipped" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span>出荷完了を含める</label>
           </div>
           <details class="distribution-settings">
             <summary>表示する担当者を設定</summary>
@@ -332,7 +348,7 @@
           <div class="material-table-wrap" tabindex="0" role="region" aria-label="完成日順の生産と在庫補充予定。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">完成予定日</th><th scope="col">製品・連番</th><th scope="col">製造総数</th><th scope="col">注文向け製造</th><th scope="col">在庫予定分</th><th scope="col">在庫入庫済</th><th scope="col">在庫追加残</th><th scope="col">完成日の在庫見込</th><th scope="col">製造・入庫</th></tr></thead><tbody id="finished-stock-plan-rows"></tbody></table></div>
         </section>
         <section class="panel material-panel" aria-labelledby="finished-stock-lots-title">
-          <div class="material-section-heading"><h2 id="finished-stock-lots-title">製造ロットから在庫を確認</h2><label class="bulk-check"><input id="finished-stock-exhausted" type="checkbox">残数0のロットも表示</label></div>
+          <div class="material-section-heading"><h2 id="finished-stock-lots-title">製造ロットから在庫を確認</h2><label class="bulk-check display-switch"><input id="finished-stock-exhausted" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span>残数0のロットも表示</label></div>
           <div class="material-table-wrap" tabindex="0" role="region" aria-label="製造日・製造担当・ロットごとの在庫。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">製品番号</th><th scope="col">ロット・製造案件</th><th scope="col">製造日</th><th scope="col">製造担当</th><th scope="col">入庫日</th><th scope="col">入庫数</th><th scope="col">残数</th><th scope="col">操作</th></tr></thead><tbody id="finished-stock-lot-rows"></tbody></table></div>
         </section>
         <section class="panel material-panel" aria-labelledby="finished-stock-history-title">
@@ -492,7 +508,7 @@
 
     <footer class="status-footer">
       <div><span class="status-dot" id="status-dot"></span><span id="status-message">接続を確認しています</span></div>
-      <div><span id="last-sync">最終同期 —</span><button class="footer-button" type="button" data-action="refresh">今すぐ更新</button></div>
+      <div><span id="last-sync">最終同期 —</span><button class="footer-button" type="button" id="refresh-button" data-action="refresh">今すぐ更新</button></div>
     </footer>
 
     <dialog class="app-dialog ledger-detail-dialog" id="ledger-detail-dialog" aria-labelledby="ledger-detail-title">
@@ -507,8 +523,8 @@
           <input type="hidden" name="id"><input type="hidden" name="version">
           <section class="edit-recovery" data-edit-recovery="order-form" aria-label="他端末との更新内容を確認" hidden></section>
           <section class="form-section"><h3>注文情報</h3><div class="form-grid">
-            <label class="field"><span>得意先 <b aria-hidden="true">必須</b></span><input name="customer" required aria-required="true"><small data-error-for="customer">注文元の名称</small></label>
-            <label class="field"><span>品名 <b aria-hidden="true">必須</b></span><input name="product" required aria-required="true"><small data-error-for="product">製作する品名</small></label>
+            <label class="field floating-field"><span>得意先 <b aria-hidden="true">必須</b></span><input name="customer" required aria-required="true" placeholder=" " autocomplete="off" aria-describedby="order-customer-help"><small id="order-customer-help" data-error-for="customer">注文元の名称</small></label>
+            <label class="field floating-field"><span>品名 <b aria-hidden="true">必須</b></span><input name="product" required aria-required="true" placeholder=" " autocomplete="off" aria-describedby="order-product-help"><small id="order-product-help" data-error-for="product">製作する品名</small></label>
             <label class="field"><span>製品番号</span><input name="productCode" maxlength="100"><small>製品構成マスタとの照合に使用</small></label>
             <label class="field"><span>材料表示（一覧・ラベル）</span><input name="labelKeywords" maxlength="40" autocomplete="off" placeholder="ｱﾘｼﾞ・白銅・ｳｽｲ・ズレピン"><small>変更を同じ製品の次回にも反映。空欄でマスタの自動表示に戻します。</small></label>
             <label class="field"><span>納期</span><input name="dueDate" type="date"><small>未確定の場合は空欄でも保存できます。</small></label>
@@ -534,10 +550,11 @@
       <form class="dialog-shell" id="polishing-form">
         <header class="dialog-header"><div><p class="dialog-kicker" id="polishing-dialog-kicker">研磨屋へ発送</p><h2 id="polishing-dialog-title">研磨に出す</h2></div><button class="icon-button" type="button" data-action="close-polishing-dialog" aria-label="研磨画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
         <div class="dialog-body">
-          <input type="hidden" name="id"><input type="hidden" name="version"><input type="hidden" name="quantity"><input type="hidden" name="eventRequestId">
+          <input type="hidden" name="id"><input type="hidden" name="version"><input type="hidden" name="eventRequestId">
           <p id="polishing-product" class="polishing-product"></p><p id="polishing-job-summary"></p>
           <p id="polishing-action-summary"></p>
           <label class="field" id="polishing-date-field"><span id="polishing-date-label">発送日</span><input type="date" name="date" required></label>
+          <label class="field" id="polishing-quantity-field" hidden><span>発送数量（丁）</span><input type="hidden" name="quantity"></label>
           <p id="polishing-dialog-status" role="status" hidden></p>
         </div>
         <footer class="dialog-footer"><button class="button button-quiet" type="button" data-action="close-polishing-dialog">閉じる</button><button class="button button-primary" id="polishing-submit-button" type="submit">研磨に出す</button></footer>
@@ -596,7 +613,7 @@
       </div>
     </dialog>
 
-    <dialog class="app-dialog import-dialog" id="import-dialog" aria-labelledby="import-dialog-title">
+    <dialog class="app-dialog intake-editor-dialog import-dialog" id="import-dialog" aria-labelledby="import-dialog-title">
       <div class="dialog-shell">
         <header class="dialog-header"><div><p class="dialog-kicker">取込</p><h2 id="import-dialog-title">注文を読み込む</h2></div><button class="icon-button" type="button" data-action="close-import-dialog" aria-label="取込画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
         <div class="dialog-body">
@@ -655,18 +672,18 @@
     <section class="label-print-sheet" id="label-print-sheet" aria-hidden="true"></section>
     <section class="distribution-print-sheet" id="distribution-print-sheet" aria-hidden="true"></section>
 
-    <dialog class="app-dialog intake-dialog" id="intake-dialog" aria-labelledby="intake-dialog-title">
+    <dialog class="app-dialog intake-editor-dialog intake-dialog" id="intake-dialog" aria-labelledby="intake-dialog-title">
       <form method="dialog" class="dialog-shell" id="intake-form">
         <header class="dialog-header"><div><p class="dialog-kicker">読取結果</p><h2 id="intake-dialog-title">内容を確認</h2></div><button class="icon-button" type="button" data-action="close-intake-dialog" aria-label="確認画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
         <div class="dialog-body"><input type="hidden" name="intakeId"><div class="source-preview" id="intake-source-preview"></div><div class="intake-learning-feedback" id="intake-learning-feedback" role="status" hidden></div><div class="form-grid" id="intake-fields"></div><div id="intake-duplicate-warning" aria-live="polite"></div>
           <fieldset class="intake-learning-options"><legend>次回の取込に使う</legend><label class="bulk-check"><input type="checkbox" name="learnProduct" checked>この製品の修正を次回にも使う</label><p>修正がなくても、確認した品名・製品番号・全長・型・刃幅・大分類を記録します。次回の自動読取で一致すればAIを省略します。数量・納期・連番は記憶しません。</p><label class="bulk-check"><input type="checkbox" name="learnNote">備考の追記も製品共通の内容として覚える</label></fieldset>
-          <div class="intake-delete-confirm" data-intake-delete-confirm hidden><p role="status"></p><div class="dialog-actions"><button class="button button-quiet" type="button" data-action="cancel-intake-delete">キャンセル</button><button class="button button-danger" type="button" data-action="confirm-intake-delete">削除する</button></div></div>
+          <div class="intake-delete-confirm" data-intake-delete-confirm hidden><p role="status"></p><div class="dialog-actions"><div class="confirm-swipe" aria-hidden="true"><span>スライドして確定</span><span class="confirm-swipe-thumb"><svg><use href="#icon-chevron"></use></svg></span></div><button class="button button-quiet" type="button" data-action="cancel-intake-delete">キャンセル</button><button class="button button-danger" type="button" data-action="confirm-intake-delete">削除する</button></div></div>
         </div>
         <footer class="dialog-footer"><button class="button button-danger" type="button" data-action="reject-intake">この品目を削除</button><button class="button button-primary" type="submit" value="approve">確認して案件へ反映</button></footer>
       </form>
     </dialog>
 
-    <dialog class="app-dialog bulk-intake-dialog" id="bulk-intake-dialog" aria-labelledby="bulk-intake-title">
+    <dialog class="app-dialog intake-editor-dialog bulk-intake-dialog" id="bulk-intake-dialog" aria-labelledby="bulk-intake-title">
       <form class="dialog-shell" id="bulk-intake-form" novalidate>
         <header class="dialog-header"><div><h2 id="bulk-intake-title">注文をまとめて確認</h2><p>一覧で修正し、選択した品目を一括反映します。</p></div><button class="icon-button" type="button" data-action="close-bulk-intake" aria-label="一括確認を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
         <div class="dialog-body bulk-intake-body">
@@ -685,11 +702,11 @@
               <div class="dialog-actions"><button class="button button-quiet" type="button" data-action="cancel-customer-command">キャンセル</button><button class="button button-primary" type="button" data-action="apply-customer-command">この内容で修正</button></div>
             </div>
           </section>
-          <div class="intake-delete-confirm" data-intake-delete-confirm hidden><p role="status"></p><div class="dialog-actions"><button class="button button-quiet" type="button" data-action="cancel-intake-delete">キャンセル</button><button class="button button-danger" type="button" data-action="confirm-intake-delete">削除する</button></div></div>
+          <div class="intake-delete-confirm" data-intake-delete-confirm hidden><p role="status"></p><div class="dialog-actions"><div class="confirm-swipe" aria-hidden="true"><span>スライドして確定</span><span class="confirm-swipe-thumb"><svg><use href="#icon-chevron"></use></svg></span></div><button class="button button-quiet" type="button" data-action="cancel-intake-delete">キャンセル</button><button class="button button-danger" type="button" data-action="confirm-intake-delete">削除する</button></div></div>
           <p id="bulk-intake-result" role="status" aria-live="polite"></p>
           <div id="bulk-intake-rows"></div>
         </div>
-        <footer class="dialog-footer"><span class="bulk-draft-note">編集内容はこの画面を閉じても保持します（再読込で破棄）。</span><button class="button button-primary" id="bulk-intake-submit" type="submit">選択した注文を反映</button></footer>
+        <footer class="dialog-footer"><span class="bulk-draft-note">編集内容は個別確認にも引き継ぎます（再読込で破棄）。</span><button class="button button-primary" id="bulk-intake-submit" type="submit">選択した注文を反映</button></footer>
       </form>
     </dialog>
 
@@ -742,6 +759,9 @@
         <footer class="dialog-footer"><button class="button button-secondary" type="button" data-action="continue-editing">編集を続ける</button><button class="button button-primary" type="button" data-action="save-close-edits">保存して閉じる</button><button class="button button-danger" type="button" data-action="discard-edits">変更を破棄して閉じる</button></footer>
       </div>
     </dialog>
+    <div class="refresh-feedback" id="refresh-feedback" aria-hidden="true" hidden>
+      <span class="activity-spinner"></span><span class="feedback-check"></span><span id="refresh-feedback-message"></span>
+    </div>
     <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="true"></div>
     <div class="background-activity" id="background-activity" role="status" aria-live="polite" hidden><span class="activity-spinner" aria-hidden="true"></span><div><strong id="background-activity-message"></strong><small>他の案件を操作できます。完了までは画面を閉じずにお使いください。</small></div></div>
     <div class="live-region sr-only" id="live-region" aria-live="polite"></div>

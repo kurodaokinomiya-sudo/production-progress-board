@@ -8,13 +8,18 @@
   const requestButton = document.getElementById("request-code");
   const verifyButton = document.getElementById("verify-code");
   const status = document.getElementById("access-status");
+  const toast = document.getElementById("access-toast");
+  const toastMessage = document.getElementById("access-toast-message");
   const openApp = document.getElementById("open-app");
   const retryAccess = document.getElementById("retry-access");
   const title = document.getElementById("access-title");
   const intro = document.getElementById("access-intro");
   const RESEND_WAIT_MS = 60_000;
+  const FEEDBACK_MS = 3_000;
+  const inputShakes = new WeakMap();
   let resendAllowedAt = 0;
   let resendTimer = null;
+  let toastTimer = null;
   let requestBusy = false;
   let verifyBusy = false;
   let verified = false;
@@ -26,6 +31,23 @@
     status.setAttribute("aria-live", tone === "error" ? "assertive" : "polite");
     if (tone) status.dataset.tone = tone;
     else delete status.dataset.tone;
+    if (toast && (tone === "success" || tone === "error")) {
+      toast.dataset.tone = tone;
+      toastMessage.textContent = message;
+      toast.hidden = false;
+      window.clearTimeout(toastTimer);
+      toastTimer = window.setTimeout(() => { toast.hidden = true; }, FEEDBACK_MS);
+    }
+  }
+
+  function markInvalid(input) {
+    input.setAttribute("aria-invalid", "true");
+    if (!input.animate || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    inputShakes.get(input)?.cancel();
+    inputShakes.set(input, input.animate(
+      [0, -3, 3, -2, 2, 0].map((x) => ({ transform: `translateX(${x}px)` })),
+      { duration: 220, easing: "ease-out" },
+    ));
   }
 
   function remainingSeconds() {
@@ -36,13 +58,17 @@
     const busy = requestBusy || verifyBusy || restoring;
     emailInput.disabled = busy || verified;
     verifyButton.disabled = busy || verified;
+    verifyButton.setAttribute("aria-busy", String(verifyBusy));
     verifyButton.textContent = verifyBusy ? "確認中…" : "確認する";
     if (retryAccess) retryAccess.disabled = busy;
     const remaining = remainingSeconds();
     requestButton.disabled = busy || remaining > 0 || verified;
+    requestButton.setAttribute("aria-busy", String(requestBusy));
     requestButton.textContent = requestBusy
       ? "送信中…"
       : remaining > 0 ? `再送信まで ${remaining} 秒` : "確認コードを送信";
+    if (!requestBusy && remaining > (RESEND_WAIT_MS - FEEDBACK_MS) / 1000) requestButton.dataset.state = "accepted";
+    else delete requestButton.dataset.state;
     if (remaining === 0 && resendTimer !== null) {
       window.clearInterval(resendTimer);
       resendTimer = null;
@@ -97,12 +123,16 @@
     if (!emailInput.reportValidity() || !codeInput.reportValidity()) return;
     if (requestBusy || verifyBusy || restoring || verified) return;
     const payload = { email: emailInput.value.trim(), code: codeInput.value, openApp: true };
+    codeInput.setAttribute("aria-invalid", "false");
     verifyBusy = true;
     updateControls();
     showStatus("確認しています…");
     try {
       const result = await serverCall("verifyAccessCode", payload);
-      if (!result?.ok) throw new Error("verification-failed");
+      if (!result?.ok) {
+        if (codeInput.value.trim() === payload.code) markInvalid(codeInput);
+        throw new Error("verification-failed");
+      }
       const remembered = !result.deviceToken || window.AppAccessSession?.save(result.deviceToken);
       verified = true;
       verifyForm.hidden = true;
@@ -124,11 +154,13 @@
     }
   });
 
-  emailInput.addEventListener("input", () => {
-    if (!verified) showStatus("");
-  });
-  codeInput.addEventListener("input", () => {
-    if (!verified) showStatus("");
+  [emailInput, codeInput].forEach((input) => {
+    input.addEventListener("invalid", () => markInvalid(input));
+    input.addEventListener("input", () => {
+      input.setAttribute("aria-invalid", "false");
+      inputShakes.get(input)?.cancel();
+      if (!verified && !requestBusy && !verifyBusy && !restoring) showStatus("");
+    });
   });
 
   async function restoreRememberedAccess() {
@@ -140,7 +172,7 @@
     if (title) title.textContent = "ロード中…";
     if (intro) intro.hidden = true;
     updateControls();
-    showStatus("保存済みの本人確認で接続しています…");
+    showStatus("保存済みの本人確認で接続しています…", "loading");
     try {
       const result = await window.AppAccessSession.restore({ openApp: true });
       if (!result?.ok) {

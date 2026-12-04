@@ -17,18 +17,22 @@
         <p class="access-intro" id="access-intro">利用するGoogleアカウントのメールアドレスを確認します。同じブラウザーでは90日間、自動で接続できます。</p>
 
         <form id="request-form" novalidate>
-          <label class="access-label" for="email">メールアドレス</label>
           <div class="access-field-row">
-            <input id="email" name="email" type="email" required maxlength="254" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" aria-describedby="email-help access-status">
-            <button class="button button-secondary" id="request-code" type="submit">確認コードを送信</button>
+            <div class="access-field">
+              <input id="email" name="email" type="email" required maxlength="254" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" placeholder=" " aria-describedby="email-help access-status">
+              <label class="access-label" for="email">メールアドレス</label>
+            </div>
+            <button class="button button-secondary" id="request-code" type="submit" data-accepted-label="送信受付済み">確認コードを送信</button>
           </div>
           <p class="access-help" id="email-help">対象のアドレスに確認コードを送ります。届いている有効なコードも使えます。</p>
         </form>
 
         <form id="verify-form" novalidate>
-          <label class="access-label" for="code">確認コード</label>
           <div class="access-field-row">
-            <input id="code" name="code" type="text" required autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9]{8}|[A-Fa-f0-9]{32}" aria-describedby="code-help access-status">
+            <div class="access-field">
+              <input id="code" name="code" type="text" required autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9]{8}|[A-Fa-f0-9]{32}" placeholder=" " aria-describedby="code-help access-status">
+              <label class="access-label" for="code">確認コード</label>
+            </div>
             <button class="button button-primary" id="verify-code" type="submit">確認する</button>
           </div>
           <p class="access-help" id="code-help">メールに届いたコードを貼り付けてください。</p>
@@ -39,6 +43,9 @@
         <a class="button button-primary open-app" id="open-app" href="<?= appUrl ?>" target="_top" hidden>アプリを開く</a>
       </section>
     </main>
+    <div class="access-toast" id="access-toast" aria-hidden="true" hidden>
+      <span class="access-check"></span><span id="access-toast-message"></span>
+    </div>
     <script src="access-session.js" defer data-inline="access-session"></script>
     <script src="access-bootstrap.js" defer data-inline="access-bootstrap"></script>
     <script src="access.js" defer data-inline="script"></script>

@@ -477,8 +477,8 @@ function scanOrderEmails(input) {
   var query = input.query || settings.gmailQuery || APP.DEFAULTS.gmailQuery;
   var requestedThreads = Number(input.maxThreads || settings.maxEmailThreads || 20);
   var maxThreads = isFinite(requestedThreads) ? Math.min(50, Math.max(1, Math.floor(requestedThreads))) : 20;
-  var existingRefs = {};
-  readIntake_().forEach(function(item) { if (item.status === "pending") existingRefs[item.sourceRef] = true; });
+  var existingRefs = Object.create(null);
+  readIntake_().forEach(function(item) { if (retainsIntakeSourceRef_(item)) existingRefs[item.sourceRef] = true; });
   readJobs_().forEach(function(job) { if (!job.archived) existingRefs[job.sourceRef] = true; });
 
   var search = listOrderEmailMessages_(query, maxThreads);

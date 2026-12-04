@@ -41,6 +41,9 @@ function getSnapshot(request) {
       return canReadImports ? materialInventorySnapshotUnlocked_(access, jobs) : null;
     });
   } else jobs = readJobs_(ordersOnly ? { unshippedOnly: true } : undefined);
+  if (!ordersOnly && access.role !== "worker" && typeof jobsWithCompletedShipmentQuantities_ === "function") {
+    jobs = jobsWithCompletedShipmentQuantities_(jobs);
+  }
   if (typeof decorateProductJobs_ === "function") jobs = decorateProductJobs_(jobs, settings);
   var snapshot = {
     jobs: jobs.map(function(job) { return jobForAccess_(job, access); }),

@@ -267,8 +267,68 @@ test("partial send and returns accumulate, batches update several jobs, and retr
   const returned = h.context.savePolishingMovement(move("A", 3, 2, "return-1", "return")).jobs[0];
   assert.equal(returned.polishing.returnedQuantity, 2);
   assert.equal(returned.polishing.sentQuantity - returned.polishing.returnedQuantity, 3);
+  assert.equal(returned.stages.finish.status, "not_started");
   h.context.savePolishingMovement(move("A", 4, 1, "return-2", "return"));
   assert.equal(h.jobs().find((job) => job.id === "A").polishing.returnedQuantity, 3);
+  h.context.savePolishingMovement(move("A", 5, 2, "last-return", "return"));
+  const attaching = h.jobs().find((job) => job.id === "A");
+  assert.equal(attaching.stages.finish.status, "working");
+  assert.equal(attaching.stages.finish.assignee, "望");
+  assert.equal(h.context.finalFinishingReady_(attaching), false, "the unsent quantity still blocks final completion");
+});
+
+test("entering attachment starts a waiting finish and preserves an explicit hold", () => {
+  const seed = harness();
+  const h = harness([fixture(seed.context, "RETURN"), fixture(seed.context, "CANCEL")]);
+  h.context.savePolishingMovement(move("RETURN", 1, 10, "send-held"));
+  h.context.saveJobProcess({ id: "RETURN", version: 2, stages: { finish: { status: "hold", assignee: "望" } } });
+  const held = h.context.savePolishingMovement(move("RETURN", 3, 10, "return-held", "return")).jobs[0];
+  assert.equal(held.stages.finish.status, "hold");
+  assert.equal(held.stages.finish.assignee, "望");
+
+  h.context.savePolishingMovement(move("CANCEL", 1, 5, "send-cancel"));
+  h.context.savePolishingMovement(move("CANCEL", 2, 3, "partial-return-cancel", "return"));
+  const canceled = h.context.savePolishingMovement(move("CANCEL", 3, 2, "clear-outstanding", "cancel")).jobs[0];
+  assert.equal(canceled.stages.finish.status, "working");
+  assert.equal(h.jobs().find((job) => job.id === "CANCEL").stages.finish.status, "working");
+  assert.equal(h.context.finalFinishingReady_(canceled), false);
+});
+
+test("legacy attachment reads as working and both save routes normalize old-client not_started input", () => {
+  const seed = harness();
+  const job = fixture(seed.context, "LEGACY", { polishing: fullReturnState() });
+  job.stages.finish = { status: "not_started", assignee: "望" };
+  const shipped = { ...job, id: "SHIPPED", shippingStatus: "shipped" };
+  const h = harness([job, shipped]);
+  const rows = h.grids.get(h.context.APP.SHEETS.JOBS);
+  const finishColumn = h.context.APP.JOB_HEADERS.indexOf("finishStatus");
+  const [existing, historical] = h.jobs();
+  assert.equal(existing.stages.finish.status, "working");
+  assert.equal(existing.stages.finish.assignee, "望");
+  assert.equal(historical.stages.finish.status, "not_started");
+  assert.equal(rows[1][finishColumn], "not_started");
+  assert.equal(h.writes.length, 0);
+
+  h.context.syncPolishingMirror_();
+  const mirror = h.grids.get(h.context.APP.SHEETS.POLISHING);
+  mirror.find((row) => row[0] === job.id)[9] = "待ち";
+  const request = { id: job.id, version: job.version, stages: { finish: { status: "not_started", assignee: "望" } }, requestId: "old-process" };
+  role = "worker";
+  try {
+    const saved = h.context.saveJobProcess(request);
+    assert.equal(saved.stages.finish.status, "working");
+    assert.equal(rows[1][finishColumn], "working");
+    assert.equal(mirror.find((row) => row[0] === job.id)[9], "中");
+    const writes = h.writes.length;
+    assert.equal(h.context.saveJobProcess(request).version, saved.version);
+    assert.equal(h.writes.length, writes);
+    assert.throws(() => h.context.saveJobProcess({ ...request, requestId: "done", version: saved.version, stages: { finish: { status: "done", assignee: "望" } } }), /全数/);
+  } finally { role = "editor"; }
+
+  const latest = h.jobs()[0];
+  const updated = h.context.saveJob({ ...latest, stages: { ...latest.stages, finish: { status: "not_started", assignee: "望" } } });
+  assert.equal(updated.stages.finish.status, "working");
+  assert.equal(rows[1][finishColumn], "working");
 });
 
 test("invalid or stale batch writes no canonical rows; over-return and over-cancel are rejected", () => {
@@ -324,11 +384,11 @@ test("a real return clears premature legacy ordinary completion so final finishi
   const payload = move(job.id, job.version, 2, "remaining-return", "return");
   const returned = h.context.savePolishingMovement(payload).jobs[0];
   assert.equal(h.context.finalFinishingReady_(returned), true);
-  assert.equal(returned.stages.finish.status, "not_started");
+  assert.equal(returned.stages.finish.status, "working");
   assert.equal(returned.stages.finish.assignee, "望");
   assert.equal(returned.shippingStatus, "not_ready");
   assert.equal(returned.version, 2);
-  assert.equal(h.grids.get(h.context.APP.SHEETS.POLISHING)[1][9], "待ち");
+  assert.equal(h.grids.get(h.context.APP.SHEETS.POLISHING)[1][9], "中");
   const changed = new Set(["polishingJson", "finishStatus", "shippingStatus", "version", "updatedAt"]);
   const stored = h.grids.get(h.context.APP.SHEETS.JOBS)[1];
   headers.forEach((header, index) => { if (!changed.has(header)) assert.deepEqual(stored[index], original[index], header); });

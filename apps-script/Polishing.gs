@@ -220,20 +220,20 @@ function savePolishingMovement(input) {
       polishing.history.push(event);
       if (dated) validatePolishingDates_(polishing.history);
       job.polishing = polishing;
+      var previousFinishStatus = job.stages.finish.status;
       if (resetFinishing) {
         job.stages.finish.status = "not_started";
         job.shippingStatus = "not_ready";
       }
+      job.stages.finish.status = attachmentFinishStatus_(job.stages.finish.status, polishing, job.shippingStatus);
       job.updatedAt = now;
       job.version = Number(job.version || 1) + 1;
       var rawRow = row._rawValues.slice();
       rawRow[columns.polishingJson] = JSON.stringify(polishing);
       rawRow[columns.updatedAt] = now;
       rawRow[columns.version] = job.version;
-      if (resetFinishing) {
-        rawRow[columns.finishStatus] = job.stages.finish.status;
-        rawRow[columns.shippingStatus] = job.shippingStatus;
-      }
+      if (resetFinishing || job.stages.finish.status !== previousFinishStatus) rawRow[columns.finishStatus] = job.stages.finish.status;
+      if (resetFinishing) rawRow[columns.shippingStatus] = job.shippingStatus;
       return { rowNumber: row._rowNumber, job: job, rawRow: rawRow, idempotent: false };
     });
     // Every item is fully checked before the first canonical write.

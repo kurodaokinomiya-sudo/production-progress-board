@@ -10,6 +10,7 @@ function harness(role = "viewer") {
   const elements = new Map();
   const classes = new Set();
   const calls = { printed: 0, saved: 0 };
+  let labelRequestId = 0;
   function element(selector) {
     if (!elements.has(selector)) elements.set(selector, {
       innerHTML: "", textContent: "", value: "", hidden: false, disabled: false, open: true, dataset: {},
@@ -21,7 +22,10 @@ function harness(role = "viewer") {
   const context = vm.createContext({
     Date, Intl, Math, Number, Object, RegExp, String, Array, Set, Map, JSON, URL, setTimeout, clearTimeout,
     document: { querySelector: element, querySelectorAll: () => [], body: { classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name) } } },
-    window: { print: () => { calls.printed += 1; assert.equal(classes.has("is-printing-labels"), true); } },
+    window: {
+      crypto: { randomUUID: () => `label-request-${++labelRequestId}` },
+      print: () => { calls.printed += 1; assert.equal(classes.has("is-printing-labels"), true); },
+    },
     localStorage: { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)) },
     requestAnimationFrame: (callback) => callback(),
   });
@@ -31,7 +35,7 @@ function harness(role = "viewer") {
   ui.state.jobs = [{ id: "one", product: "鋭匙鉗子", category: "鋭匙鉗子", dueDate: "2026-04-10", quantity: 4, version: 2, shippingStatus: "not_ready", labelPrintStatus: "waiting", distributionAssignee: "幹", stages: { welding: { assignee: "豊", status: "working" } } }];
   ui.state.labelPrintSelection = new Set(["one"]);
   ui.api.markLabelsPrinted = async () => { calls.saved += 1; return []; };
-  return { ui, element, calls };
+  return { ui, element, calls, context };
 }
 
 test("owner's Gmail search draft survives sync and further typing while a save is in flight", async () => {
@@ -72,6 +76,7 @@ test("viewer label printing keeps queue state and never exposes or submits print
   ui.printSelectedLabels();
   assert.equal(calls.printed, 1);
   assert.equal(ui.state.labelPrintPendingConfirmation.length, 0);
+  assert.equal(ui.state.labelPrintRequestId, "");
   assert.equal(ui.state.labelPrintConfirmationVisible, false);
   assert.equal(element("#label-print-result").hidden, true);
   assert.equal(element("#label-print-result [data-action='confirm-label-printed']").disabled, true);
@@ -91,6 +96,33 @@ test("editor print still requires explicit confirmation before modifying the que
   assert.equal(element("#label-print-result").hidden, false);
   assert.equal(element("#label-print-result [data-action='confirm-label-printed']").disabled, false);
 });
+
+for (const selected of [false, true]) {
+  test(`label confirmation retries the original selection and request ID (${selected ? "selection action" : "after printing"})`, async () => {
+    const { ui, element, context } = harness("editor");
+    vm.runInContext("renderAll = () => {}; showToast = () => {};", context);
+    ui.state.jobs.push({ ...ui.state.jobs[0], id: "two", version: 4 });
+    ui.state.labelPrintSelection.add("two");
+    const requests = [];
+    ui.api.markLabelsPrinted = async (payload) => {
+      requests.push(JSON.parse(JSON.stringify(payload)));
+      if (requests.length === 1) {
+        ui.state.jobs[0] = { ...ui.state.jobs[0], version: 3, labelPrintStatus: "printed" };
+        throw new Error("synthetic second job failure");
+      }
+      return ui.state.jobs.map((job) => ({ ...job, labelPrintStatus: "printed" }));
+    };
+    if (!selected) ui.printSelectedLabels();
+    await ui.confirmLabelsPrinted(element("#initial-confirmation"), { selected });
+    assert.equal(element("#label-print-result").hidden, false);
+    assert.deepEqual(requests[0], { requestId: "label-request-1", jobs: [{ id: "one", version: 2 }, { id: "two", version: 4 }] });
+    await ui.confirmLabelsPrinted(element("#retry-confirmation"));
+    assert.deepEqual(requests[1], requests[0]);
+    assert.equal(ui.state.labelPrintRequestId, "");
+    assert.equal(ui.state.labelPrintPendingConfirmation.length, 0);
+    assert.equal(element("#label-print-result").hidden, true);
+  });
+}
 
 test("viewer can read stage, shipping and distribution assignment after filtering without mutation controls", () => {
   const { ui, element } = harness();
