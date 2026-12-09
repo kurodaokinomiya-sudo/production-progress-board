@@ -30,7 +30,7 @@ async function setup(page, { stock = 0, shipped = 0, replenishment = false, bran
     const returned = await api.savePolishingMovement({ action: "return", requestId: "qa-polish-return", date: todayIso(), items: [{ id, version: sent.jobs[0].version, quantity: job.quantity }] });
     job = returned.jobs[0];
     job = await api.saveJob({ ...job, requestId: "qa-finish", stages: { ...job.stages, finish: { status: "done", assignee: "豊" } } });
-    if (shipped) await api.shipFinishedStock({ requestId: "qa-ship", expectedVersion: (await api.getFinishedStock()).version, productId: "26001", orderJobId: id, jobVersion: job.version, quantity: shipped, date: todayIso(), purpose: "sale" });
+    if (shipped) await api.shipFinishedStock({ requestId: "qa-ship", expectedVersion: (await api.getFinishedStock()).version, productId: "26001", orderJobId: id, jobVersion: job.version, customer: job.customer, orderRef: job.serialNo, quantity: shipped, date: todayIso(), purpose: "sale" });
     await refreshData(); await finishedStockUi.refresh();
   }, { stock, shipped, replenishment, brand, id: jobId });
 }

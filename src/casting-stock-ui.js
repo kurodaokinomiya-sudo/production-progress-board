@@ -117,7 +117,6 @@
     const noteEdits = new Map();
     const pendingSaves = new Set();
     const failedSaves = new Map();
-    const attempts = new Map();
 
     const field = (name) => form.elements.namedItem(name);
     const partFor = (id) => snapshot?.items.find((item) => item.id === id);
@@ -765,13 +764,19 @@
       if (type === "editOrder") {
         const order = draft.order;
         const latest = editableOrderFor(order.id);
-        summary.textContent = latest?.revision !== order.revision
-          ? "発注内容が更新されました。内容を確認してから編集を開き直してください。"
-          : [
-            balanceText("発注数", order.quantity, quantity),
-            "入庫済 " + qty(order.received) + "個",
-            balanceText("発注残", order.remaining, Math.max(0, quantity - order.received)),
-          ].join(" ／ ");
+        if (latest?.revision !== order.revision) {
+          summary.textContent = "発注内容が更新されました。内容を確認してから編集を開き直してください。";
+          return;
+        }
+        const current = root.CastingStock.orderQuantityBalance(order, order.quantity);
+        const after = root.CastingStock.orderQuantityBalance(order, quantity);
+        const lines = [
+          balanceText("発注数", order.quantity, quantity),
+          "入庫済 " + qty(order.received) + "個",
+          balanceText("発注残", order.remaining, after.remaining),
+        ];
+        if (order.shortClosed) lines.push(balanceText("入荷なし", current.unreceived, after.unreceived) + "（完了）");
+        summary.textContent = lines.join(" ／ ");
         return;
       }
       const item = partFor(draft.partId);
@@ -918,10 +923,10 @@
       }
       const updated = dialog.open;
       if (!updated) {
-        draft = previous;
+        const { fingerprint, opId, uncertain } = recovery;
+        draft = { ...previous, retry: !conflict && opId ? { fingerprint, opId, uncertain } : null };
         show(recovery.title, recovery.markup, recovery.submitLabel);
         dialog._editBaseline = baseline;
-        if (!conflict && recovery.opId) attempts.set(recovery.fingerprint, recovery.opId);
       }
 
       const original = new Map(baseline ? JSON.parse(baseline) : []);
@@ -935,9 +940,10 @@
       if (updated && field("variant")) field("variant").dispatchEvent(new Event("change", { bubbles: true }));
       updateEntrySummary();
       if (conflict && !updated) submit.disabled = true;
-      setStatus("casting-dialog-status", conflict && updated
-        ? recovery.message + " 最新の内容に入力を復元しました。確認してから保存してください。"
-        : recovery.message, "error");
+      let message = recovery.message;
+      if (conflict && updated) message += " 最新の内容に入力を復元しました。確認してから保存してください。";
+      if (recovery.uncertain) message = "保存結果を確認できませんでした。同じ内容で再試行できます。";
+      setStatus("casting-dialog-status", message, "error");
       failedSaves.delete(partId);
       return true;
     }
@@ -1051,16 +1057,26 @@
       }
 
       const fingerprint = JSON.stringify(request);
-      if (!isStart && !attempts.has(fingerprint)) {
-        if (attempts.size >= 20) attempts.delete(attempts.keys().next().value);
-        attempts.set(fingerprint, root.crypto.randomUUID());
+      const { retry } = draft;
+      if (retry?.uncertain && retry.opId && retry.fingerprint !== fingerprint) {
+        setStatus("casting-dialog-status", "保存結果が未確認です。元の入力で再試行するか、在庫と履歴を確認してから新しい操作を開いてください。", "error");
+        return;
       }
       const attemptGeneration = generation;
       const isCurrent = () => generation === attemptGeneration && options.canEdit();
-      const opId = attempts.get(fingerprint);
+      const opId = isStart ? undefined : retry?.fingerprint === fingerprint ? retry.opId : root.crypto.randomUUID();
       const recovery = {
         partId, previous: draft, fields, fingerprint, opId, baseline: dialog._editBaseline, markup: modalContent.innerHTML,
         title: find("casting-dialog-title").textContent, submitLabel: submit.textContent,
+      };
+      const finishSave = (result) => {
+        pendingSaves.delete(partId);
+        if (!accept(result)) renderPanel();
+        const success = request.completeOrder ? "実入庫を記録し、発注を完了しました。"
+          : type === "cancelOrder" ? "発注残を取り消しました。" : type === "reverse" ? "記録を取り消しました。"
+          : type === "correctQuantity" ? "数量を訂正しました。"
+          : isStart ? "鋳物在庫の管理を開始しました。" : submitLabels[type] + "しました。";
+        setStatus("casting-stock-status", success, "success");
       };
       pendingSaves.add(partId);
       failedSaves.delete(partId);
@@ -1071,30 +1087,38 @@
       try {
         const result = isStart ? await options.api.startCastingInventory({ sourceRevision: recovery.previous.sourceRevision })
           : await options.api.saveCastingInventoryChange({ ...request, opId });
-        if (!isCurrent()) return;
-        pendingSaves.delete(partId);
-        if (!accept(result)) renderPanel();
-        attempts.delete(fingerprint);
-        const success = request.completeOrder ? "実入庫を記録し、発注を完了しました。"
-          : type === "cancelOrder" ? "発注残を取り消しました。" : type === "reverse" ? "記録を取り消しました。"
-          : type === "correctQuantity" ? "数量を訂正しました。"
-          : isStart ? "鋳物在庫の管理を開始しました。" : submitLabels[type] + "しました。";
-        setStatus("casting-stock-status", success, "success");
+        if (isCurrent()) finishSave(result);
       } catch (error) {
         if (!isCurrent()) return;
+        const message = String(error?.message || "");
         recovery.message = errorMessage(error);
-        recovery.conflict = /CASTING_STOCK_(?:ORDER|RECORD|SOURCE)_CHANGED:|別の端末でこの在庫が更新/.test(String(error?.message || ""));
+        recovery.conflict = /CASTING_STOCK_(?:ORDER|RECORD|SOURCE)_CHANGED:|別の端末でこの在庫が更新/.test(message);
+        recovery.uncertain = Boolean(opId) && !recovery.conflict && !/CASTING_STOCK_[A-Z_]+:/.test(message);
         if (recovery.conflict) {
-          attempts.delete(fingerprint);
           if (read) await read;
           if (!isCurrent()) return;
           await refresh({ passive: true });
+        }
+        if (recovery.uncertain) {
+          let result;
+          try {
+            result = await options.api.getCastingInventory({ opId });
+          } catch {
+            // A failed lookup leaves the same operation available for an explicit retry.
+          }
+          if (!isCurrent()) return;
+          if (result?.operationRecorded === true) {
+            finishSave(result);
+            return;
+          }
+          if (result?.operationRecorded === false) accept(result);
         }
         if (!isCurrent()) return;
         pendingSaves.delete(partId);
         failedSaves.set(partId, recovery);
         renderPanel();
-        const notice = "鋳物在庫を保存できませんでした。" + recovery.message;
+        const notice = recovery.uncertain ? "鋳物在庫の保存結果を確認できませんでした。"
+          : "鋳物在庫を保存できませんでした。" + recovery.message;
         setStatus("casting-stock-status", notice, "error");
         options.notify(notice, { tone: "error", sticky: true,
           action: { label: "入力内容を開く", run: () => reopenFailedSave(recovery) } });
@@ -1203,7 +1227,6 @@
         draft = null;
         pendingSaves.clear();
         failedSaves.clear();
-        attempts.clear();
         dialog._editBaseline = null;
         modalContent.replaceChildren();
         find("casting-stock-rows").replaceChildren();

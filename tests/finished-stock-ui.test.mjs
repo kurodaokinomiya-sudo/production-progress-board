@@ -486,6 +486,98 @@ function shipmentHarness(quantity = 5) {
   return { h, job, lotId: h.snapshot().lots.find(lot => lot.lotNo === "lot-A").id };
 }
 
+test("a destination change requires review of the current customer and serial before a new shipment", async () => {
+  const { h, job } = shipmentHarness();
+  await h.ready(); await h.open("ship", { orderJobId: job.id });
+  h.fields.quantity.value = "2";
+  h.fields.note.value = "今回の入力";
+  const updated = { ...job, customer: "最新の得意先", serialNo: "B-202", version: job.version + 1 };
+  h.setJobs([updated]);
+  // The original request reaches the locked workflow before a passive sync.
+  await h.submit();
+  assert.equal(h.snapshot().products[0].stockQuantity, 7);
+  assert.match(h.get("#finished-stock-form-status").textContent, /最新の得意先.*B-202/);
+  assert.equal(h.fields.customer.value, job.customer);
+  await h.submit();
+  assert.equal(h.snapshot().products[0].stockQuantity, 7, "reviewing the new target makes no write");
+  assert.equal(h.fields.customer.value, updated.customer);
+  assert.equal(h.fields.orderRef.value, updated.serialNo);
+  assert.equal(h.fields.customer.readOnly, true);
+  assert.equal(h.fields.orderRef.readOnly, true);
+  assert.equal(h.fields.quantity.value, "2");
+  assert.equal(h.fields.note.value, "今回の入力");
+  await h.submit();
+  const [shipment] = h.snapshot().history.filter(event => event.action === "ship");
+  assert.equal(shipment.customer, updated.customer);
+  assert.equal(shipment.orderRef, updated.serialNo);
+  assert.equal(shipment.quantity, 2);
+  assert.equal(h.snapshot().products[0].stockQuantity, 5);
+});
+
+test("a passive sync cannot apply stale order quantities from an open shipment schedule", async () => {
+  const { h, job } = shipmentHarness();
+  await h.ready(); await h.open("schedule", { jobId: job.id });
+  h.fields.shipDate.value = "2026-10-25";
+  h.commit("schedule", { requestId: "other-device", expectedVersion: h.snapshot().version, jobId: job.id, jobVersion: job.version,
+    orderQuantity: 8, stockQuantity: 6, shipmentMode: "split", shipDate: "2026-10-21" });
+  await h.ui.refresh({ passive: true });
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 0);
+  assert.match(h.get("#finished-stock-form-status").textContent, /注文8丁.*在庫.*6丁/);
+  assert.equal(h.fields.orderQuantity.value, "5");
+  assert.equal(h.fields.shipDate.value, "2026-10-25");
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 0);
+  assert.equal(h.fields.orderQuantity.value, "8");
+  assert.equal(h.fields.stockQuantity.value, "6");
+  assert.equal(h.fields.shipDate.value, "2026-10-25");
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 1);
+  assert.deepEqual([h.snapshot().orders[0].quantity, h.snapshot().orders[0].stockTargetQuantity, h.snapshot().orders[0].shipDate], [8, 6, "2026-10-25"]);
+});
+
+test("a shipment draft preserves its original selected product until the latest one is reviewed", async () => {
+  const h = harness();
+  const job = { id: "correction", version: 1, product: "Tezoe スタンツェ 直上", productCode: "26001", customer: "合成先", serialNo: "SPEC", quantity: 2, stockPlannedQuantity: 0 };
+  h.setJobs([job]);
+  for (const [index, productId] of ["26001", "26002"].entries()) h.commit("opening", { requestId: productId, expectedVersion: index, productId, quantity: 2, date: "2026-10-20", note: "合成" });
+  await h.ready(); await h.open("ship", { orderJobId: job.id });
+  h.fields.lotId.value = h.snapshot().lots.find(lot => lot.productId === job.productCode).id;
+  h.setJobs([{ ...job, version: 2, productCode: "26002", product: "Tezoe スタンツェ 直下" }]);
+  await h.ui.refresh({ passive: true });
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 0);
+  assert.match(h.get("#finished-stock-form-status").textContent, /26002.*直下/);
+  assert.equal(h.fields.productId.value, "26001");
+  await h.submit();
+  assert.equal(h.fields.productId.value, "26002");
+  assert.equal(h.fields.lotId.value, "");
+  assert.equal(h.calls.mutations.length, 0);
+  await h.submit();
+  assert.equal(h.snapshot().products.find(product => product.id === "26001").stockQuantity, 2);
+  assert.equal(h.snapshot().products.find(product => product.id === "26002").stockQuantity, 0);
+});
+
+test("unrelated changes can sync while a schedule is open and a lost reply keeps exactly one event", async () => {
+  const { h, job } = shipmentHarness();
+  await h.ready(); await h.open("schedule", { jobId: job.id });
+  h.fields.shipDate.value = "2026-10-25";
+  h.commit("opening", { requestId: "unrelated-opening", expectedVersion: h.snapshot().version, productId: "26002", quantity: 2, date: "2026-10-20", note: "合成別品番" });
+  await h.ui.refresh({ passive: true });
+  let lost = true;
+  h.setMutation((action, payload) => { const result = h.commit(action, payload); if (lost) { lost = false; throw new Error("lost schedule reply"); } return result; });
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 1);
+  assert.equal(h.snapshot().orders[0].shipDate, "2026-10-25");
+  job.version += 1;
+  h.setJobs([job]);
+  await h.ui.refresh({ passive: true });
+  await h.close(); await h.open("schedule", { jobId: job.id });
+  await h.submit();
+  assert.deepEqual(h.calls.mutations[0], h.calls.mutations[1]);
+  assert.equal(h.snapshot().history.filter(event => event.action === "schedule").length, 2);
+});
+
 for (const fullOrder of [false, true]) {
   test(`lost shipment reply preserves exhausted lot and ${fullOrder ? "fully shipped" : "remaining"} order across reopen`, async () => {
     const { h, job, lotId } = shipmentHarness(fullOrder ? 2 : 5);

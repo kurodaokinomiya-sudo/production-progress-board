@@ -56,7 +56,7 @@ async function setup(h) {
   await a.openFinishedStock({ requestId: "opening", expectedVersion: 0, productId: "26001", quantity: 5, date: "2026-10-01", note: "合成fixture" });
   await a.saveFinishedStockSchedule({ requestId: "schedule", expectedVersion: 1, jobId: order.id, jobVersion: order.version, orderQuantity: 5, stockQuantity: 5, shipmentMode: "split", shipDate: "", completionDate: "" });
   order = await a.saveJob({ ...order, quantity: 0, requestId: "zero" });
-  const ship = (quantity, date, requestId, expectedVersion) => a.shipFinishedStock({ requestId, expectedVersion, productId: "26001", orderJobId: order.id, jobVersion: order.version, quantity, date, purpose: "sale" });
+  const ship = (quantity, date, requestId, expectedVersion) => a.shipFinishedStock({ requestId, expectedVersion, productId: "26001", orderJobId: order.id, jobVersion: order.version, customer: order.customer, orderRef: order.serialNo, quantity, date, purpose: "sale" });
   return { order, ship };
 }
 
@@ -188,7 +188,7 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
     await a.reverseFinishedStock(reversal);
     assert.equal(h.jobs().find(j => j.id === order.id).version, reopened.version);
     await assert.rejects(async () => a.saveJob({ ...reopened, shippingStatus: "shipped", requestId: "too-soon" }), /研磨|最終仕上げ|出荷予定/);
-    await a.shipFinishedStock({ requestId: "replacement", expectedVersion: reversed.version, productId: "26001", orderJobId: reopened.id, jobVersion: reopened.version, quantity: 2, date: "2026-10-03", purpose: "sale" });
+    await a.shipFinishedStock({ requestId: "replacement", expectedVersion: reversed.version, productId: "26001", orderJobId: reopened.id, jobVersion: reopened.version, customer: reopened.customer, orderRef: reopened.serialNo, quantity: 2, date: "2026-10-03", purpose: "sale" });
     const fulfilledAgain = await a.saveJob({ ...reopened, shippingStatus: "shipped", requestId: "fulfill-again" });
     assert.equal(fulfilledAgain.completedAt, "2026-10-02T15:00:00.000Z");
     assert.equal(fulfilledAgain.stages.finish.status, order.stages.finish.status);
@@ -243,7 +243,105 @@ async function manufacturingReady(h, { quantity = 3, stockPlannedQuantity = 0, i
 }
 
 async function shipMixed(a, job, quantity) {
-  return a.shipFinishedStock({ requestId: "mixed-stock-ship", expectedVersion: (await a.getFinishedStock()).version, productId: "26001", orderJobId: job.id, jobVersion: job.version, quantity, date: "2026-10-02", purpose: "sale" });
+  return a.shipFinishedStock({ requestId: "mixed-stock-ship", expectedVersion: (await a.getFinishedStock()).version, productId: "26001", orderJobId: job.id, jobVersion: job.version, customer: job.customer, orderRef: job.serialNo, quantity, date: "2026-10-02", purpose: "sale" });
+}
+
+for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
+  test(`${name}: linked shipment validates the confirmed destination even with the current job version`, async () => {
+    const h = await factory(), a = h.api;
+    const old = await manufacturingReady(h, { initialStock: 7 });
+    const latest = await a.saveJob({ ...old, customer: "新しい得意先", serialNo: "B-202", requestId: "changed-destination" });
+    const request = { requestId: "confirmed-destination", expectedVersion: (await a.getFinishedStock()).version, productId: "26001", orderJobId: latest.id,
+      jobVersion: latest.version, quantity: 2, date: "2026-10-02", purpose: "sale" };
+    for (const confirmation of [{ customer: old.customer, orderRef: latest.serialNo }, { customer: latest.customer, orderRef: old.serialNo }, {}]) {
+      await assert.rejects(async () => a.shipFinishedStock({ ...request, ...confirmation }), /得意先.*連番.*確認/);
+    }
+    assert.equal((await a.getFinishedStock()).products[0].stockQuantity, 7);
+    const confirmed = { ...request, customer: latest.customer, orderRef: latest.serialNo };
+    await a.shipFinishedStock(confirmed);
+    const result = await a.shipFinishedStock(confirmed);
+    assert.equal(result.products[0].stockQuantity, 5);
+    assert.equal(result.history.filter(event => event.action === "ship").length, 1);
+  });
+
+  test(`${name}: already shipped production cannot be counted again as replenishment`, async () => {
+    const h = await factory(), a = h.api;
+    const job = await manufacturingReady(h, { initialStock: 2 });
+    await shipMixed(a, job, 2);
+    const completed = await a.saveJob({ ...job, shippingStatus: "shipped", requestId: "customer-completion" });
+    assert.equal(completed.customerShipmentQuantity, 5);
+    await assert.rejects(async () => a.saveJob({ ...completed, stockPlannedQuantity: 3, requestId: "extra-receipts" }), /出荷.*再開/);
+    const updated = await a.saveJob({ ...completed, note: "無関係な連絡", requestId: "after-shipment-note" });
+    assert.equal(updated.customerShipmentQuantity, 5);
+    assert.equal(updated.stockPlannedQuantity, 0);
+    assert.equal((await a.getFinishedStock()).lots.filter(lot => lot.jobId === job.id).length, 0);
+  });
+
+  test(`${name}: production in excess of a fixed completed order can still be received`, async () => {
+    const h = await factory(), a = h.api;
+    const job = await manufacturingReady(h, { quantity: 6, initialStock: 2 });
+    await shipMixed(a, job, 2);
+    const completed = await a.saveJob({ ...job, shippingStatus: "shipped", requestId: "surplus-completion" });
+    const surplus = await a.saveJob({ ...completed, stockPlannedQuantity: 3, requestId: "set-surplus" });
+    const received = await a.receiveFinishedStock({ requestId: "receive-surplus", expectedVersion: (await a.getFinishedStock()).version,
+      jobId: surplus.id, jobVersion: surplus.version, quantity: 3, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
+    assert.equal(surplus.customerShipmentQuantity, 5);
+    assert.equal(received.products[0].stockQuantity, 3);
+    assert.equal(received.lots.find(lot => lot.jobId === job.id).quantity, 3);
+  });
+
+  test(`${name}: received units prevent reverting finishing and polishing until their movements are canceled`, async () => {
+    const h = await factory(), a = h.api;
+    const job = await manufacturingReady(h, { quantity: 5, stockPlannedQuantity: 3, scheduledStock: 0 });
+    const received = await a.receiveFinishedStock({ requestId: "partial-receipt", expectedVersion: (await a.getFinishedStock()).version, jobId: job.id, jobVersion: job.version,
+      quantity: 2, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
+    const undo = { action: "undo-return", requestId: "undo-received-return", items: [{ id: job.id, version: job.version, quantity: 5, returnRequestId: "mixed-return" }] };
+    const reset = { id: job.id, version: job.version, stages: { ...job.stages, finish: { status: "working", assignee: "豊" } }, requestId: "reset-received-finish" };
+    const before = JSON.stringify(h.jobs());
+    await assert.rejects(async () => a.savePolishingMovement(undo), /在庫受領.*取り消/);
+    await assert.rejects(async () => a.saveJobProcess(reset), /在庫受領.*取り消/);
+    assert.equal(JSON.stringify(h.jobs()), before);
+    const independent = await a.shipFinishedStock({ requestId: "received-shipment", expectedVersion: received.version, productId: "26001", quantity: 1,
+      date: "2026-10-02", customer: "別の得意先", orderRef: "別出荷", purpose: "sale" });
+    assert.equal(independent.products[0].stockQuantity, 1);
+    const receiptId = received.lots.find(lot => lot.jobId === job.id).id;
+    await assert.rejects(async () => a.reverseFinishedStock({ requestId: "undo-used-receipt", expectedVersion: independent.version, eventId: receiptId,
+      date: "2026-10-03", note: "合成訂正" }), /出荷済み/);
+    const canceledShip = await a.reverseFinishedStock({ requestId: "undo-independent", expectedVersion: independent.version,
+      eventId: independent.history.find(event => event.action === "ship").id, date: "2026-10-03", note: "合成訂正" });
+    const canceledReceipt = await a.reverseFinishedStock({ requestId: "undo-receipt", expectedVersion: canceledShip.version,
+      eventId: receiptId, date: "2026-10-03", note: "合成訂正" });
+    const undone = await a.savePolishingMovement(undo);
+    assert.equal(undone.jobs[0].polishing.returnedQuantity, 0);
+    assert.equal(undone.jobs[0].stages.finish.status, "not_started");
+    assert.equal(canceledReceipt.products[0].stockQuantity, 0);
+    assert.equal(canceledReceipt.history.filter(event => event.action === "reverse").length, 2);
+  });
+
+  test(`${name}: together-shipment uses current demand, manufactured quantity and reserved stock`, async () => {
+    const h = await factory(), a = h.api;
+    const job = await manufacturingReady(h, { initialStock: 2 });
+    const schedule = async (orderQuantity, shipmentMode, stockQuantity = 2) => a.saveFinishedStockSchedule({
+      requestId: `attach-${orderQuantity}-${shipmentMode}-${stockQuantity}`, expectedVersion: (await a.getFinishedStock()).version,
+      jobId: job.id, jobVersion: job.version, orderQuantity, stockQuantity, shipmentMode, shipDate: "2026-10-02" });
+    const ship = async (quantity, requestId) => a.shipFinishedStock({ requestId, expectedVersion: (await a.getFinishedStock()).version,
+      productId: "26001", orderJobId: job.id, jobVersion: job.version, customer: job.customer, orderRef: job.serialNo, quantity,
+      date: "2026-10-02", purpose: "sale" });
+    await schedule(8, "together");
+    await assert.rejects(() => ship(2, "too-little-manufacturing"), /必要.*製造/);
+    assert.equal((await a.getFinishedStock()).products[0].stockQuantity, 2);
+    await schedule(5, "together");
+    let result = await ship(1, "together-partial");
+    assert.equal(result.products[0].stockQuantity, 1);
+    assert.equal(result.orders[0].remainingQuantity, 4);
+    await schedule(6, "together", 3);
+    await assert.rejects(() => ship(1, "not-enough-reserved-stock"), /在庫.*揃/);
+    await schedule(8, "split");
+    result = await ship(1, "split-next");
+    assert.equal(result.products[0].stockQuantity, 0);
+    assert.equal(result.orders[0].remainingQuantity, 6);
+    assert.equal(result.history.filter(event => event.action === "ship").length, 2);
+  });
 }
 
 for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
@@ -379,7 +477,7 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
     assert.equal(reversed.orders.find(order => order.jobId === job.id).stockTargetQuantity, 2);
     assert.equal(h.jobs().find(entry => entry.id === job.id).version, reopened.version);
     await assert.rejects(async () => a.saveJob({ ...reopened, shippingStatus: "shipped", requestId: "n02-premature-complete" }), /在庫からの出荷予定分が残っています/);
-    await a.shipFinishedStock({ requestId: "n02-replacement", expectedVersion: reversed.version, productId: "26001", orderJobId: job.id, jobVersion: reopened.version, quantity: 2, date: "2026-10-03", purpose: "sale" });
+    await a.shipFinishedStock({ requestId: "n02-replacement", expectedVersion: reversed.version, productId: "26001", orderJobId: job.id, jobVersion: reopened.version, customer: reopened.customer, orderRef: reopened.serialNo, quantity: 2, date: "2026-10-03", purpose: "sale" });
     await a.saveJob({ ...reopened, shippingStatus: "shipped", requestId: "n02-complete-again" });
     const completedAgain = JSON.stringify(h.jobs()), stockAgain = JSON.stringify(await a.getFinishedStock());
     await a.reverseFinishedStock(request);

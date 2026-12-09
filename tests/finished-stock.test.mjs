@@ -238,7 +238,7 @@ test("custom Tezoe replenishment and order shipment follow the existing stock an
     jobId: "J-1", jobVersion: 2, quantity: 1, date: "2026-10-20", productionDate: "2026-10-19", producers: ["河"],
   })), /別の端末/);
   const shipped = h.mutate("ship", h.input({
-    productId, orderJobId: "J-1", jobVersion: 3, quantity: 2, date: "2026-10-20", purpose: "sale",
+    productId, orderJobId: "J-1", jobVersion: 3, customer: h.jobs[0].customer, orderRef: h.jobs[0].serialNo, quantity: 2, date: "2026-10-20", purpose: "sale",
   }));
   assert.equal(shipped.snapshot.orders[0].shippedQuantity, 2);
   assert.equal(shipped.snapshot.products.find(product => product.id === productId).stockQuantity, 3);
@@ -454,7 +454,7 @@ test("existing stock fulfillment is reconciled from its recorded shipment despit
   const h = pureHarness([job]);
   h.mutate("opening", h.input({ productId: "26011", quantity: 4, date: "2026-10-19", note: "棚卸" }));
   h.mutate("schedule", h.input({ jobId: job.id, jobVersion: job.version, orderQuantity: 4, stockQuantity: 4, shipmentMode: "split" }));
-  const shipped = h.mutate("ship", h.input({ productId: "26011", orderJobId: job.id, jobVersion: job.version, quantity: 4, date: "2026-10-20", purpose: "sale" }));
+  const shipped = h.mutate("ship", h.input({ productId: "26011", orderJobId: job.id, jobVersion: job.version, customer: job.customer, orderRef: job.serialNo, quantity: 4, date: "2026-10-20", purpose: "sale" }));
   job.product = "Tezoe スタンツェ 弱弯下";
   assert.equal(h.stock.fulfillment(job, h.events), null);
   job.shippingStatus = "shipped";
@@ -575,7 +575,8 @@ test("orders reserve stock once, capture customer demand across manufacturing ch
   const projection = vm.runInNewContext(`${sources[0]}\nFinishedStockOrders.forecast`, { Date, Math, Number, Object, RegExp, String, Array, JSON, Error, isFinite, parseInt });
   assert.equal(projection(snap, "26001", "2026-11-12").quantity, 0);
   assert.throws(() => h.mutate("ship", h.input({ productId: "26001", quantity: 1, date: "2026-10-20", customer: "他受注", orderRef: "他", purpose: "sale" })), /確保済み/);
-  const ship = h.input({ productId: "26001", orderJobId: job.id, jobVersion: 4, quantity: 2, date: "2026-10-20", customer: "改ざん", orderRef: "改ざん", purpose: "sale" });
+  const ship = h.input({ productId: "26001", orderJobId: job.id, jobVersion: 4, quantity: 2, date: "2026-10-20", customer: job.customer, orderRef: job.serialNo, purpose: "sale" });
+  assert.throws(() => h.mutate("ship", { ...ship, customer: "別の得意先" }), /得意先.*連番/);
   result = h.mutate("ship", ship);
   assert.equal(result.event.customer, job.customer);
   assert.equal(result.event.orderJobId, job.id);
@@ -598,8 +599,8 @@ test("schedule validates identities, stock targets, dates, stale jobs and togeth
     assert.throws(() => h.mutate("schedule", h.input({ ...data, ...change })), /FINISHED_STOCK_INVALID/);
   }
   h.mutate("schedule", h.input(data));
-  const ship = { productId: "26001", orderJobId: "J-1", jobVersion: 3, quantity: 2, date: "2026-10-20", customer: "田中医科", orderRef: "受注", purpose: "sale" };
-  assert.throws(() => h.mutate("ship", h.input(ship)), /製造完了後/);
+  const ship = { productId: "26001", orderJobId: "J-1", jobVersion: 3, quantity: 2, date: "2026-10-20", customer: "田中医科", orderRef: "26-1", purpose: "sale" };
+  assert.throws(() => h.mutate("ship", h.input(ship)), /必要な製造分/);
   h.jobs[0].stages.finish.status = "done";
   h.mutate("ship", h.input(ship));
   assert.throws(() => h.mutate("schedule", h.input({ ...data, stockQuantity: 1 })), /在庫出荷予定数/);

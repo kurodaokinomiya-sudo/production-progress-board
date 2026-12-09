@@ -286,8 +286,14 @@ globalThis.CastingStock = (function () {
     return order;
   }
 
+  function orderQuantityBalance(order, orderedQuantity) {
+    const difference = Math.max(0, orderedQuantity - order.received);
+    return order.shortClosed ? { remaining: 0, unreceived: difference }
+      : { remaining: difference, unreceived: 0 };
+  }
+
   function updateOrderBalance(order, revision) {
-    order.remaining = order.shortClosed ? 0 : Math.max(0, order.quantity - order.received);
+    order.remaining = orderQuantityBalance(order, order.quantity).remaining;
     order.revision = revision;
   }
 
@@ -876,8 +882,11 @@ globalThis.CastingStock = (function () {
     return result;
   }
 
-  function project(seed, events) {
-    return snapshot(seed, replay(seed, events));
+  function project(seed, events, opId) {
+    const state = replay(seed, events);
+    const result = snapshot(seed, state);
+    if (opId !== undefined) result.operationRecorded = state.history.has(operationId(opId));
+    return result;
   }
 
   function historyForPart(seed, events, partId) {
@@ -904,5 +913,5 @@ globalThis.CastingStock = (function () {
     return { event, snapshot: snapshot(seed, state) };
   }
 
-  return Object.freeze({ LOCATIONS, project, apply, historyForPart, previewQuantityCorrection });
+  return Object.freeze({ LOCATIONS, project, apply, historyForPart, previewQuantityCorrection, orderQuantityBalance });
 })();

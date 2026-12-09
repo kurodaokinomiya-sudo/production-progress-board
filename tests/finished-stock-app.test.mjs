@@ -147,7 +147,7 @@ test("linked stock shipment clears its allocation and preserves trace without ch
     shippingStatus: "not_ready", stages: { finish: { status: "done", assignee: "豊" } } }));
   await ui.api.openFinishedStock({ requestId: "linked-opening", expectedVersion: 0, productId: "26001", quantity: 2, date: "2026-10-01", note: "現物確認", lotNo: "LINKED-LOT" });
   const request = { requestId: "linked-shipping", expectedVersion: 1, orderJobId: saved.id, jobVersion: saved.version,
-    productId: "26001", quantity: 2, date: "2026-10-02", purpose: "sale", note: "受注分を先に出荷" };
+    productId: "26001", customer: saved.customer, orderRef: saved.serialNo || saved.id, quantity: 2, date: "2026-10-02", purpose: "sale", note: "受注分を先に出荷" };
   const snapshot = await ui.api.shipFinishedStock(request);
   assert.equal((await ui.api.shipFinishedStock(request)).version, snapshot.version);
   const order = snapshot.orders.find(entry => entry.jobId === saved.id);

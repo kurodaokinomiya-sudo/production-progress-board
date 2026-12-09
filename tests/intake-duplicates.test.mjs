@@ -134,7 +134,11 @@ test("別端末が先に登録した案件をロック取得後に検知し既�
   h.addJob();
   const candidate = h.addCandidate();
   const preview = h.context.approveIntake(h.request(candidate));
-  h.beforeLock(() => h.addJob(order({ product: "追加された別案件" }), { sourceRef: "other-terminal" }));
+  h.beforeLock(() => {
+    const addedOrder = order({ product: "追加された別案件" });
+    const { duplicateSignature } = h.context.IntakeDuplicates.inspectManual(addedOrder, h.context.readJobs_());
+    h.addJob(addedOrder, { sourceRef: "other-terminal", duplicateDecision: { action: "add_separate", signature: duplicateSignature } });
+  });
   const result = h.context.approveIntake(h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature }));
   assert.equal(result.code, "INTAKE_DUPLICATE");
   assert.equal(result.matches.length, 2);

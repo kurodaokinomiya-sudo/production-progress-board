@@ -397,12 +397,14 @@ test("confirmed excess increases stock by the actual quantity and remains linked
   const order = partial.orders[0];
   assert.equal(order.remaining, 6);
   assert.equal(order.received, 4);
+  assert.deepEqual(CastingStock.orderQuantityBalance(order, 12), { remaining: 8, unreceived: 0 });
   const extra = request("receive", "confirmed-excess", { quantity: 9, orderId: order.id, expectedOrderRemainder: 6,
     expectedOrders: [{ id: order.id, revision: order.revision }], confirmOverReceipt: true });
   const delivered = ledger.save(extra);
   assert.equal(stockAt(delivered, "raw"), 46);
   assert.deepEqual(delivered.orders, []);
   assert.deepEqual(delivered.completedOrders[0], { ...order, remaining: 0, received: 13, revision: extra.opId });
+  assert.deepEqual(CastingStock.orderQuantityBalance(delivered.completedOrders[0], 12), { remaining: 0, unreceived: 0 });
   assert.equal(delivered.history[0].excessQuantity, 3);
   assert.deepEqual(delivered.history[0].orderAllocations, [{ orderId: order.id, quantity: 6 }]);
   assert.deepEqual(ledger.save(extra), delivered);
@@ -459,6 +461,7 @@ test("a confirmed shortage closes an order with the actual receipt and undo rest
   assert.equal(ledger.events.length, 3);
 
   const edit = editRequest("edit-short-closed-order", completed.completedOrders[0], { quantity: 15, note: "発注書を確認" });
+  assert.deepEqual(CastingStock.orderQuantityBalance(completed.completedOrders[0], 15), { remaining: 0, unreceived: 7 });
   const edited = ledger.save(edit);
   assert.deepEqual(edited.orders, []);
   assert.deepEqual(edited.completedOrders, [{

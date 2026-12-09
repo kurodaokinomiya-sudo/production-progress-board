@@ -52,6 +52,15 @@ var FinishedStockOrders = (function () {
   function finishReady(job) {
     return !!(job && job.stages && job.stages.finish && job.stages.finish.status === "done" && polishingReady(job));
   }
+  function togetherShipmentIssue(order) {
+    if (order.shipmentMode !== "together") return "";
+    if (order.allocatedQuantity < order.stockTargetQuantity) return "一緒に出荷する在庫分が揃うまでお待ちください。出荷予定と現在庫を確認してください。";
+    var needed = order.remainingQuantity - order.stockTargetQuantity;
+    if (needed > 0 && (order.orderProductionQuantity < needed || !order.finishReady)) {
+      return "一緒に出荷するために必要な製造分が揃っていません。製造数量・研磨の全数戻り・最終仕上げを確認してください。";
+    }
+    return "";
+  }
   function productId(value) {
     if (value && typeof value === "object") return text(value.id || value.productId || value.code);
     return text(value);
@@ -250,7 +259,7 @@ var FinishedStockOrders = (function () {
       var job = entry.job;
       orders.push({
         jobId: text(job.id), jobVersion: number(job.version), productId: entry.productId,
-        customer: text(job.customer), serialNo: text(job.serialNo), dueDate: entry.dueDate,
+        customer: text(job.customer), serialNo: text(job.serialNo), product: text(job.product), dueDate: entry.dueDate,
         createdAt: entry.createdAt, quantity: entry.quantity, totalQuantity: number(job.quantity),
         remainingQuantity: entry.remainingQuantity, shippedQuantity: entry.shippedQuantity,
         stockTargetQuantity: entry.stockTargetQuantity, orderProductionQuantity: entry.orderProductionQuantity,
@@ -348,5 +357,5 @@ var FinishedStockOrders = (function () {
 
   return { project: project, forecast: forecast, isStockOnly: isStockOnly, isShipmentSchedule: isShipmentSchedule, plannedQuantity: plannedQuantity,
     customerManufacturingQuantity: customerManufacturingQuantity, withCompletedShipmentQuantities: withCompletedShipmentQuantities,
-    shipmentMatches: shipmentMatches, SHIPMENT_IDENTITY_ISSUE: SHIPMENT_IDENTITY_ISSUE };
+    shipmentMatches: shipmentMatches, finishReady: finishReady, togetherShipmentIssue: togetherShipmentIssue, SHIPMENT_IDENTITY_ISSUE: SHIPMENT_IDENTITY_ISSUE };
 }());

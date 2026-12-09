@@ -45,8 +45,8 @@ test("local confirmed orders, shared Tezoe stock and dedicated stock survive API
   assert.equal(retry.id, saved.id);
   assert.equal(ui.api.read().jobs.length, 1);
   await assert.rejects(ui.api.saveJob({ ...input, quantity: 4 }), /リクエストID/);
-  await ui.api.saveJob(order({ product: "Tezoe スタンツェ（直・上向）", productCode: "26001", quantity: 2, requestId: "tezoe-shared" }));
-  await ui.api.saveJob(order({ product: "Tezoe スタンツェ（直・下向）", productCode: "26002", specShape: "直・下向", quantity: 2, requestId: "tezoe-dedicated" }));
+  await ui.api.saveJob(order({ product: "Tezoe スタンツェ（直・上向）", productCode: "26001", quantity: 2, serialNo: "MATERIAL-LOCAL-2", requestId: "tezoe-shared" }));
+  await ui.api.saveJob(order({ product: "Tezoe スタンツェ（直・下向）", productCode: "26002", specShape: "直・下向", quantity: 2, serialNo: "MATERIAL-LOCAL-3", requestId: "tezoe-dedicated" }));
   const snapshot = await ui.api.getSnapshot();
   assert.equal(stock(snapshot.materialInventory, "CK001").stockQuantity, 23);
   assert.equal(stock(snapshot.materialInventory, "CK002").stockQuantity, 42);

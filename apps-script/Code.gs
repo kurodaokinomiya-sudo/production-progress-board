@@ -57,7 +57,7 @@ function getSnapshot(request) {
     requestedSince: request && request.since ? request.since : null
   };
   if (legacy) {
-    snapshot.intake = canReadImports ? readIntake_({ pendingOnly: true }) : [];
+    snapshot.intake = canReadImports ? readIntake_({ pendingOnly: true, includeApprovalRecovery: true, jobs: jobs }) : [];
     snapshot.accessSettings = access.isAdmin ? getAccessSettings() : null;
     snapshot.aiImport = canReadImports ? getAiImportStatus() : { configured: false, ready: false, model: "" };
   }
@@ -69,7 +69,7 @@ function getIntakeSnapshot() {
   requireEditorAccess_();
   ensureSheet_(getSpreadsheet_(), APP.SHEETS.INTAKE, APP.INTAKE_HEADERS);
   requireEditorAccess_();
-  return { intake: readIntake_({ pendingOnly: true }), aiImport: getAiImportStatus() };
+  return { intake: readIntake_({ pendingOnly: true, includeApprovalRecovery: true }), aiImport: getAiImportStatus() };
 }
 
 function saveSettings(input) {

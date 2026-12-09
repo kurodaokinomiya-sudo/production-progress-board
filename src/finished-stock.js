@@ -234,11 +234,6 @@ var FinishedStock = (function () {
     });
     return { events: histories, requests: requests, byId: byId, reversed: reversed, lots: lots, lotById: lotById, activeShipments: activeShipments, productNotes: productNotes };
   }
-  function polishReady(job) {
-    var polishing = job.polishing || {};
-    var quantity = Number(job.quantity);
-    return Number.isSafeInteger(quantity) && quantity > 0 && polishing.sentQuantity === quantity && polishing.returnedQuantity === quantity;
-  }
   function fulfillment(job, events) {
     function quantity(value) {
       if ((typeof value !== "number" && typeof value !== "string") || !text(value)) fail("数量を確認してください。");
@@ -344,7 +339,7 @@ var FinishedStock = (function () {
         return;
       }
       var producers = Object.keys(job.stages || {}).map(function (key) { return text(job.stages[key] && job.stages[key].assignee); }).filter(Boolean);
-      plans.push({ jobId: text(job.id), productId: product.id, product: product.name, customer: text(job.customer), serialNo: text(job.serialNo), dueDate: text(job.dueDate), quantity: quantity - received, plannedQuantity: quantity, receivedQuantity: received, totalQuantity: Number(job.quantity || 0), orderQuantity: Math.max(0, Number(job.quantity || 0) - quantity), finishReady: !!(job.stages && job.stages.finish && job.stages.finish.status === "done" && polishReady(job)), jobVersion: Number(job.version || 0), producers: Array.from(new Set(producers)), stageAssignees: Object.keys(job.stages || {}).reduce(function (out, key) { out[key] = text(job.stages[key] && job.stages[key].assignee); return out; }, {}) });
+      plans.push({ jobId: text(job.id), productId: product.id, product: product.name, customer: text(job.customer), serialNo: text(job.serialNo), dueDate: text(job.dueDate), quantity: quantity - received, plannedQuantity: quantity, receivedQuantity: received, totalQuantity: Number(job.quantity || 0), orderQuantity: Math.max(0, Number(job.quantity || 0) - quantity), finishReady: FinishedStockOrders.finishReady(job), jobVersion: Number(job.version || 0), producers: Array.from(new Set(producers)), stageAssignees: Object.keys(job.stages || {}).reduce(function (out, key) { out[key] = text(job.stages[key] && job.stages[key].assignee); return out; }, {}) });
     });
     var productRows = products.map(function (product) {
       var productLots = state.lots.filter(function (lot) { return lot.productId === product.id; });
@@ -360,10 +355,38 @@ var FinishedStock = (function () {
     Object.keys(projection).forEach(function (key) { result[key] = projection[key]; });
     return result;
   }
+  function receivedFinishingIssue(job, previous, lots) {
+    if (!previous || FinishedStockOrders.finishReady(job) || !lots.length) return "";
+    var nextPolishing = job.polishing || {}, previousPolishing = previous.polishing || {};
+    var changed = FinishedStockOrders.finishReady(previous) || Number(job.quantity) !== Number(previous.quantity) ||
+      text(job.stages && job.stages.finish && job.stages.finish.status) !== text(previous.stages && previous.stages.finish && previous.stages.finish.status) ||
+      Number(nextPolishing.returnedQuantity || 0) < Number(previousPolishing.returnedQuantity || 0) ||
+      Number(nextPolishing.sentQuantity || 0) < Number(previousPolishing.sentQuantity || 0);
+    if (!changed) return "";
+    var receipt = "この案件は在庫受領済みです。Tezoe製品在庫の履歴で在庫受領を先に取り消してください。";
+    return lots.some(function(lot) { return lot.remainingQuantity < lot.quantity; }) ?
+      "この案件は在庫受領後に出荷済みです。Tezoe製品在庫の履歴で関連する出荷を先に取り消し、続けて在庫受領を取り消してください。" : receipt;
+  }
+  function validateReceivedFinishing(job, previous, events) {
+    if (!needsJobValidation(job, previous) || FinishedStockOrders.finishReady(job) || !events.length) return;
+    var lots = normalizeEvents(events).lots.filter(function(lot) { return lot.jobId === text(job.id); });
+    var issue = receivedFinishingIssue(job, previous, lots);
+    if (issue) throw new Error(issue);
+  }
+  function validateCompletedAllocation(job, schedule, shipped, previous) {
+    if (job.shippingStatus !== "shipped" || FinishedStockOrders.isStockOnly(job)) return;
+    var manufacturing = FinishedStockOrders.customerManufacturingQuantity(job);
+    var shortage = schedule && schedule.orderQuantity !== undefined ? manufacturing === null || manufacturing + shipped < schedule.orderQuantity
+      : previous && planned(job) !== planned(previous) && manufacturing !== FinishedStockOrders.customerManufacturingQuantity(previous);
+    if (shortage) fail("出荷済みの注文数量を維持できません。完成品リストで出荷を再開し、製造数量と在庫補充の内訳を確認してください。");
+  }
   function validateJob(job, previous, events) {
     job = job || {};
     var quantity = planned(job), received = 0, state = normalizeEvents(events || []), jobId = text(job.id);
-    state.lots.forEach(function (lot) { if (jobId && lot.jobId === jobId) received += lot.quantity; });
+    var receivedLots = state.lots.filter(function(lot) { return jobId && lot.jobId === jobId; });
+    receivedLots.forEach(function(lot) { received += lot.quantity; });
+    var finishingIssue = receivedFinishingIssue(job, previous, receivedLots);
+    if (finishingIssue) fail(finishingIssue);
     var newProduct = quantity ? productFor(job) : null;
     if (!quantity && isTezoe(job)) {
       var code = text(job.productCode).normalize("NFKC").toUpperCase(), product = text(job.product).normalize("NFKC");
@@ -389,6 +412,10 @@ var FinishedStock = (function () {
     if (schedule && schedule.orderQuantity > 0 && !reopeningAsSaved) {
       var scheduledIdentity = productFor(job);
       if (!scheduledIdentity || scheduledIdentity.id !== schedule.productId) fail("出荷予定を設定済みの受注の製品は変更できません。注文数量を0にして予定を解除してから変更してください。");
+    }
+    if (events && previous && needsJobValidation(job, previous) && previous.shippingStatus === "shipped" && job.shippingStatus === "shipped") {
+      if (FinishedStockOrders.isStockOnly(previous) !== FinishedStockOrders.isStockOnly(job)) fail("出荷済み案件の在庫用区分を変更するには、完成品リストで出荷を再開してください。");
+      if (Number(job.quantity) !== Number(previous.quantity) || quantity !== planned(previous)) validateCompletedAllocation(job, schedule, shipped, previous);
     }
     return quantity;
   }
@@ -477,7 +504,15 @@ var FinishedStock = (function () {
       if (Number(job.version || 0) !== Number(input.jobVersion)) fail("案件が別の端末で更新されています。画面を更新してください。");
       var product = productFor(job), quantity = safeInteger(input.quantity, 1, MAX_QUANTITY, "数量");
       if (!product || product.id !== text(input.productId || product.id)) fail("製品番号を確認してください。");
-      if (!job.stages || !job.stages.finish || job.stages.finish.status !== "done" || !polishReady(job)) fail("最終仕上げ完了後、研磨から全数量が戻った案件だけ在庫へ受領できます。");
+      if (!FinishedStockOrders.finishReady(job)) fail("最終仕上げ完了後、研磨から全数量が戻った案件だけ在庫へ受領できます。");
+      if (job.shippingStatus === "shipped" && !FinishedStockOrders.isStockOnly(job)) {
+        var receiptSchedules = state.events.filter(function(entry) { return entry.jobId === job.id && FinishedStockOrders.isShipmentSchedule(entry); });
+        var shipmentSchedule = receiptSchedules[receiptSchedules.length - 1];
+        var receiptShipments = state.activeShipments.filter(function(entry) { return entry.orderJobId === job.id; });
+        if (shipmentSchedule && shipmentSchedule.productId !== product.id || receiptShipments.some(function(entry) { return !FinishedStockOrders.shipmentMatches(entry, job, product.id); })) fail(FinishedStockOrders.SHIPMENT_IDENTITY_ISSUE);
+        var previouslyShipped = receiptShipments.reduce(function(total, entry) { return total + entry.quantity; }, 0);
+        validateCompletedAllocation(job, shipmentSchedule, previouslyShipped);
+      }
       if (date > today) fail("実際の入庫日には今日までの日付を入力してください。");
       var productionDate = isoDate(input.productionDate, "製造日");
       if (productionDate > today || productionDate > date) fail("製造日は今日まで、入庫日以前の日付にしてください。");
@@ -500,8 +535,10 @@ var FinishedStock = (function () {
         linkedOrder = current.orders.filter(function (order) { return order.jobId === orderJobId; })[0];
         if (!linkedOrder || linkedOrder.productId !== shipProduct.id || linkedOrder.remainingQuantity <= 0) fail("出荷する受注の製品・残数を確認してください。");
         if (Number(linkedOrder.jobVersion) !== Number(input.jobVersion)) fail("案件が別の端末で更新されています。画面を更新してください。");
+        if (text(input.customer) !== linkedOrder.customer || text(input.orderRef) !== (linkedOrder.serialNo || linkedOrder.jobId)) fail("得意先・連番が確認時と一致しません。最新の受注を確認してください。");
         if (event.quantity > linkedOrder.allocatedQuantity) fail("出荷数量がこの受注に確保できる在庫数を超えています。");
-        if (linkedOrder.shipmentMode === "together" && linkedOrder.shortageQuantity > 0 && !linkedOrder.finishReady) fail("不足分と一緒に出荷する場合は、不足分の製造完了後に記録してください。");
+        var togetherIssue = FinishedStockOrders.togetherShipmentIssue(linkedOrder);
+        if (togetherIssue) fail(togetherIssue);
         event.orderJobId = orderJobId;
       } else {
         var availableProduct = current.products.filter(function (row) { return row.id === shipProduct.id; })[0];
@@ -545,5 +582,5 @@ var FinishedStock = (function () {
     var resultSnapshot = snapshot({ jobs: options.jobs || [], events: candidateEvents });
     return { event: event, snapshot: resultSnapshot, retry: false };
   }
-  return { CATALOG: catalog(), catalog: catalog, snapshot: snapshot, prepareMutation: prepareMutation, normalizePlannedQuantity: normalizePlannedQuantity, needsJobValidation: needsJobValidation, validateJob: validateJob, validateShipmentCompletion: validateShipmentCompletion, productFor: productFor, fulfillment: fulfillment, fulfillmentReversals: fulfillmentReversals, reopenFulfilledJob: reopenFulfilledJob, hash: hash };
+  return { CATALOG: catalog(), catalog: catalog, snapshot: snapshot, prepareMutation: prepareMutation, normalizePlannedQuantity: normalizePlannedQuantity, needsJobValidation: needsJobValidation, validateJob: validateJob, validateShipmentCompletion: validateShipmentCompletion, validateReceivedFinishing: validateReceivedFinishing, productFor: productFor, fulfillment: fulfillment, fulfillmentReversals: fulfillmentReversals, reopenFulfilledJob: reopenFulfilledJob, hash: hash };
 }());

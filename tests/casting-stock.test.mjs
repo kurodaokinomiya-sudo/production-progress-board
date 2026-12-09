@@ -286,6 +286,48 @@ test("workers can record casting operations, lose access on downgrade, and can s
   assert.throws(() => context.getCastingInventory(), /3行目/);
 });
 
+test("workers can confirm an interrupted casting save by ID without writing another ledger row", () => {
+  const { context, control, grid } = serviceHarness();
+  context.startCastingInventory({ sourceRevision: control.sourceRevision });
+  control.role = "worker";
+  const process = operation("process", "lookup-process", { quantity: 3 });
+  const use = operation("use", "lookup-use", { variant: "processed" });
+  const count = operation("count", "lookup-count", { expectedQuantity: 7, quantity: 9 });
+  const order = operation("order", "lookup-order", { quantity: 10 });
+  const receive = operation("receive", "lookup-receive", {
+    orderId: order.opId, quantity: 6, expectedOrderRemainder: 10,
+    expectedOrders: [{ id: order.opId, revision: order.opId }], completeOrder: true,
+  });
+  for (const request of [process, use, count, order, receive]) {
+    const rows = grid.length;
+    assert.equal(context.getCastingInventory({ opId: request.opId }).operationRecorded, false);
+    assert.equal(grid.length, rows);
+    control.failFlush = true;
+    assert.throws(() => context.saveCastingInventoryChange(request), /reply lost after append/);
+    const confirmed = context.getCastingInventory({ opId: request.opId });
+    assert.equal(confirmed.operationRecorded, true);
+    assert.equal(confirmed.history[0].id, request.opId);
+    assert.equal(confirmed.history[0].actor, "worker@example.com");
+    assert.equal(context.saveCastingInventoryChange(request).revision, confirmed.revision);
+    assert.equal(grid.length, rows + 1);
+  }
+  const reread = context.getCastingInventory({ opId: process.opId });
+  assert.equal(reread.operationRecorded, true);
+  assert.equal(stockAt(reread, "raw"), 15);
+  assert.equal(stockAt(reread, "processed", "2F"), 2);
+  assert.equal(reread.history.length, 5);
+  assert.equal(reread.completedOrders[0].received, 6);
+  assert.equal(reread.completedOrders[0].remaining, 0);
+  assert.equal(reread.completedOrders[0].shortClosed, true);
+  assert.throws(() => context.getCastingInventory({ opId: "invalid" }), /記録ID/);
+  const reads = control.spreadsheetReads;
+  for (const role of ["viewer", "anonymous"]) {
+    control.role = role;
+    assert.throws(() => context.getCastingInventory({ opId: process.opId }), /WORKER_REQUIRED/);
+    assert.equal(control.spreadsheetReads, reads);
+  }
+});
+
 test("a backdated receipt allocates only to orders that existed on the receipt date", () => {
   const { context, control, grid } = serviceHarness();
   context.startCastingInventory({ sourceRevision: source.sourceRevision });
@@ -373,6 +415,8 @@ test("part history includes older records across phases and shares the current r
   const recent = CastingStock.project(seed, events).history;
   assert.equal(recent.length, 151);
   assert.deepEqual(recent.filter(row => row.partId === "sample").map(row => row.id), [adjustments.at(-1).opId]);
+  assert.equal(CastingStock.project(seed, events, first.opId).operationRecorded, true);
+  assert.equal(CastingStock.project(seed, events, colored.opId).operationRecorded, true);
 
   const history = CastingStock.historyForPart(seed, events, "sample");
   assert.deepEqual(history.map(row => row.id), [first, ...adjustments, colored, reversal].map(request => request.opId).reverse());
@@ -400,6 +444,7 @@ test("the part history RPC requires worker access before reading and preserves t
   assert.equal(history[0].id, event.request.opId);
   assert.equal(history[0].canReverse, true);
   assert.equal(context.getCastingInventoryHistory("new-sample").length, 0);
+  assert.equal(context.getCastingInventory({ opId: event.request.opId }).operationRecorded, true);
   assert.equal(JSON.stringify(grid), original);
   assert.equal(control.sourceReads, 0);
 

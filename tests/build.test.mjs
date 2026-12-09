@@ -185,7 +185,8 @@ test("品名から大分類と仕様を補完し、未判定は確認可能な�
 test("案件削除は物理削除せず、更新番号付きの非表示化と復元を行う", () => {
   assert.match(html, /id="order-delete-action"/);
   assert.match(html, /data-action="delete-order"/);
-  assert.match(script, /api\.setJobArchived\(\{ id, version, archived: true \}\)/);
+  assert.match(script, /changeOrderArchive\(\{ id, version, archived: true, requestId: window\.crypto\.randomUUID\(\) \}\)/);
+  assert.match(script, /api\.setJobArchived\(\{ \.\.\.request, reconcileOnly: true \}\)/);
   assert.match(script, /label: "元に戻す"/);
   assert.match(script, /archived: false/);
   assert.match(repository, /function setJobArchived\(input\)/);

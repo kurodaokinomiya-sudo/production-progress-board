@@ -119,6 +119,18 @@ var IntakeDuplicates = (function () {
     return JSON.stringify([approvalContent(order), choices.learnProduct, choices.learnNote, choices.editedFields]);
   }
 
+  function approvalFromSignature(signature) {
+    try {
+      var value = JSON.parse(signature);
+      if (!Array.isArray(value) || !Array.isArray(value[0]) || value[0].length !== approvalTextFields.length + 2) return null;
+      var order = Object.fromEntries(approvalTextFields.map(function(field, index) { return [field, value[0][index]]; }));
+      order.quantity = value[0][approvalTextFields.length];
+      order.stockPlannedQuantity = value[0][approvalTextFields.length + 1];
+      var choices = approvalChoices({ learnProduct: value[1], learnNote: value[2], editedFields: value[3] });
+      return approvalSignature(order, choices) === signature ? Object.assign({ order: order }, choices) : null;
+    } catch (error) { return null; }
+  }
+
   function inspect(options) {
     options = options || {};
     var order = options.order || {}, intakeId = text(options.intakeId), matches = [];
@@ -126,7 +138,7 @@ var IntakeDuplicates = (function () {
     var batchById = Object.create(null);
     batchItems.forEach(function(entry) { if (entry) batchById[text(entry.intakeId)] = entry; });
     (options.jobs || []).forEach(function(job) {
-      if (!job || (text(job.sourceType) === "intake" && text(job.sourceRef) === intakeId)) return;
+      if (!job || (intakeId && text(job.sourceType) === "intake" && text(job.sourceRef) === intakeId)) return;
       var matchReasons = reasons(order, job);
       if (!matchReasons.length) return;
       var status = job.archived === true || text(job.archived).toLowerCase() === "true" ? "archived"
@@ -162,6 +174,10 @@ var IntakeDuplicates = (function () {
     };
   }
 
+  function inspectManual(order, jobs) {
+    return inspect({ order: order, jobs: jobs });
+  }
+
   function decisionAccepted(duplicate, decision) {
     return Boolean(duplicate && duplicate.matches && duplicate.matches.length && decision && decision.action === "add_separate" &&
       text(decision.signature) === duplicate.duplicateSignature);
@@ -170,6 +186,7 @@ var IntakeDuplicates = (function () {
   return Object.freeze({
     identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision,
     approvalOrder: approvalOrder, approvalContent: approvalContent, approvalChoices: approvalChoices,
-    approvalSignature: approvalSignature, approvalConflictMessage: approvalConflictMessage
+    approvalSignature: approvalSignature, approvalFromSignature: approvalFromSignature, inspectManual: inspectManual,
+    approvalConflictMessage: approvalConflictMessage
   });
 }());

@@ -11,6 +11,7 @@
   const button = (action, label, attributes = "") => `<button class="button button-secondary material-row-button" type="button" data-stock-action="${action}" ${attributes}>${label}</button>`;
   const ACTIONS = { opening: "手元の在庫追加", receive: "製造分の入庫", ship: "在庫から出荷", reverse: "記録の取消", schedule: "出荷予定を設定", completion: "完成予定日を設定", note: "製品の備考を編集" };
   const APIS = { opening: "openFinishedStock", receive: "receiveFinishedStock", ship: "shipFinishedStock", reverse: "reverseFinishedStock", schedule: "saveFinishedStockSchedule", completion: "saveFinishedStockSchedule", note: "saveFinishedStockNote" };
+  const scheduleStock = (order) => number(order.hasSchedule ? order.stockTargetQuantity : order.allocatedQuantity) + number(order.shippedQuantity);
 
   function create(options = {}) {
     const doc = root.document;
@@ -31,6 +32,7 @@
     const asof = () => q("#finished-stock-asof")?.value || today();
     const forecast = (id, until = asof()) => root.FinishedStockOrders.forecast(snapshot, id, until);
     const orderFor = (id) => snapshot?.orders?.find((entry) => entry.jobId === id);
+    const productionFor = (id) => snapshot?.productions?.find((entry) => entry.jobId === id);
     const nameFor = (id) => { const p = product(id); return p ? `${p.code || "品番なし"} ${p.name}` : id; };
     const loading = () => Boolean(reading && !reading.passive);
     const usable = () => permitted() && snapshot && !dirty && !pending && !loading();
@@ -43,8 +45,9 @@
         else el.disabled = !usable() || el.dataset.stockUnavailable === "true" && !(el.dataset.stockAction === "ship" && unresolvedShipment(el.dataset.productId));
       });
       form?.querySelectorAll("input, select, textarea, button").forEach((el) => { el.disabled = pending || !permitted() || Boolean(attempt?.unconfirmed && el.name); });
+      if (draft?.action === "ship" && field("orderJobId")?.value) field("productId").disabled = true;
       form?.setAttribute("aria-busy", String(pending));
-      text("#finished-stock-submit", draft?.action === "note" ? pending ? "保存中…" : "備考を保存" : pending ? "記録しています…" : attempt?.unconfirmed ? "前回の記録を確認する" : draft?.action === "reverse" ? "理由を残して取り消す" : "記録する");
+      text("#finished-stock-submit", draft?.action === "note" ? pending ? "保存中…" : "備考を保存" : pending ? "記録しています…" : attempt?.unconfirmed ? "前回の記録を確認する" : draft?.reconfirmation ? "最新情報を反映する" : draft?.action === "reverse" ? "理由を残して取り消す" : "記録する");
     }
 
     function updateForecast() {
@@ -78,7 +81,11 @@
     function paintOrders() {
       const orders = snapshot.orders || [];
       text("#finished-stock-orders-count", `${orders.length}件`);
-      q("#finished-stock-order-rows").innerHTML = orders.map((o) => `<tr data-stock-order="${escape(o.jobId)}"><th scope="row"><strong>${escape(nameFor(o.productId))}</strong><small>${escape(o.customer)} / ${escape(o.serialNo || o.jobId)}</small></th><td>${count(o.quantity)}${o.hasSchedule ? "" : '<small>製造総数−在庫予定</small>'}</td><td>${count(o.shippedQuantity)}</td><td>${count(o.remainingQuantity)}</td><td class="finished-stock-number">${count(o.allocatedQuantity)}${o.hasSchedule && o.stockTargetQuantity > 0 ? `<small>出荷予定残 ${count(o.stockTargetQuantity)}丁</small>` : ""}</td><td class="${o.shortageQuantity > 0 ? "finished-stock-shortage" : ""}">${count(o.shortageQuantity)}</td><td>${escape(o.shipDate || "未定")}${o.shipDate && o.shipDate < today() && (o.shipmentMode === "together" ? o.remainingQuantity > 0 : o.stockTargetQuantity > 0) ? '<small class="finished-stock-badge">出荷予定日超過</small>' : ""}<small>${o.shipmentMode === "together" ? "不足分と一緒に出荷" : "在庫分を先に出荷"}</small></td><td>${o.shortageQuantity > 0 ? escape(o.completionDate || "未定") : "在庫で対応可"}<small>製造総数 ${count(o.totalQuantity)}丁</small>${o.shortageQuantity > 0 && !o.finishReady && o.completionDate && o.completionDate < today() ? '<small class="finished-stock-badge">完成予定日超過・要確認</small>' : ""}${button("job", "製造計画", `data-job-id="${escape(o.jobId)}"`)}</td><td>${o.hasSchedule && o.totalQuantity === 0 && o.quantity > 0 && o.remainingQuantity === 0 && o.shippedQuantity === o.quantity ? button("fulfill", "受注履行完了", `data-job-id="${escape(o.jobId)}"`) : ""}${button("schedule", "出荷予定", `data-job-id="${escape(o.jobId)}"`)}${button("ship", "この受注へ出荷", `data-product-id="${escape(o.productId)}" data-order-job-id="${escape(o.jobId)}" data-stock-unavailable="${o.allocatedQuantity <= 0 || o.shipmentMode === "together" && o.shortageQuantity > 0 && !o.finishReady}"`)}</td></tr>`).join("") || empty(9, "未出荷のTezoe受注はありません。注文入力・取込の確定後に自動で表示します。");
+      q("#finished-stock-order-rows").innerHTML = orders.map((o) => {
+        const shipmentIssue = o.stockTargetQuantity > 0 ? root.FinishedStockOrders.togetherShipmentIssue(o) : "";
+        const attributes = `data-product-id="${escape(o.productId)}" data-order-job-id="${escape(o.jobId)}" data-stock-unavailable="${o.allocatedQuantity <= 0 || Boolean(shipmentIssue)}"`;
+        return `<tr data-stock-order="${escape(o.jobId)}"><th scope="row"><strong>${escape(nameFor(o.productId))}</strong><small>${escape(o.customer)} / ${escape(o.serialNo || o.jobId)}</small></th><td>${count(o.quantity)}${o.hasSchedule ? "" : '<small>製造総数−在庫予定</small>'}</td><td>${count(o.shippedQuantity)}</td><td>${count(o.remainingQuantity)}</td><td class="finished-stock-number">${count(o.allocatedQuantity)}${o.hasSchedule && o.stockTargetQuantity > 0 ? `<small>出荷予定残 ${count(o.stockTargetQuantity)}丁</small>` : ""}</td><td class="${o.shortageQuantity > 0 ? "finished-stock-shortage" : ""}">${count(o.shortageQuantity)}</td><td>${escape(o.shipDate || "未定")}${o.shipDate && o.shipDate < today() && (o.shipmentMode === "together" ? o.remainingQuantity > 0 : o.stockTargetQuantity > 0) ? '<small class="finished-stock-badge">出荷予定日超過</small>' : ""}<small>${o.shipmentMode === "together" ? "不足分と一緒に出荷" : "在庫分を先に出荷"}</small></td><td>${o.shortageQuantity > 0 ? escape(o.completionDate || "未定") : "在庫で対応可"}<small>製造総数 ${count(o.totalQuantity)}丁</small>${o.shortageQuantity > 0 && !o.finishReady && o.completionDate && o.completionDate < today() ? '<small class="finished-stock-badge">完成予定日超過・要確認</small>' : ""}${button("job", "製造計画", `data-job-id="${escape(o.jobId)}"`)}</td><td>${o.hasSchedule && o.totalQuantity === 0 && o.quantity > 0 && o.remainingQuantity === 0 && o.shippedQuantity === o.quantity ? button("fulfill", "受注履行完了", `data-job-id="${escape(o.jobId)}"`) : ""}${button("schedule", "出荷予定", `data-job-id="${escape(o.jobId)}"`)}${button("ship", "この受注へ出荷", attributes)}${shipmentIssue ? `<small class="finished-stock-warning">${escape(shipmentIssue)}</small>` : ""}</td></tr>`;
+      }).join("") || empty(9, "未出荷のTezoe受注はありません。注文入力・取込の確定後に自動で表示します。");
       const issues = snapshot.issues || [];
       const issuePanel = q("#finished-stock-issues");
       if (issuePanel) issuePanel.hidden = !issues.length;
@@ -184,6 +191,72 @@
     const values = () => Object.fromEntries(Array.from(form.elements).filter((element) => element.name).map((element) => [element.name, element.value]));
     const draftKey = (d) => `${d.action}:${d.jobId || d.eventId || d.orderJobId || d.lotId || d.productId || "all"}`;
 
+    function targetSignature(action, target) {
+      if (!target) return "";
+      const identity = [target.jobId, target.productId, target.product, target.customer, target.serialNo];
+      if (action === "ship") return JSON.stringify([...identity, target.remainingQuantity, target.allocatedQuantity,
+        target.stockTargetQuantity, target.orderProductionQuantity, target.shipmentMode, target.finishReady]);
+      if (action === "completion") return JSON.stringify([...identity, target.dueDate, target.completionDateOverride, target.totalQuantity]);
+      return JSON.stringify([...identity, target.dueDate, target.quantity, scheduleStock(target), target.shippedQuantity,
+        target.shipmentMode, target.shipDate, target.completionDateOverride, target.totalQuantity, target.orderProductionQuantity]);
+    }
+
+    function draftTarget(data) {
+      if (draft.action === "ship" && data.orderJobId) return { before: draft.shipOrders[data.orderJobId], latest: orderFor(data.orderJobId) };
+      if (draft.action === "schedule") return { before: draft.target, latest: orderFor(draft.jobId) };
+      if (draft.action === "completion") return { before: draft.target, latest: productionFor(draft.jobId) };
+      return null;
+    }
+
+    function updateLinkedFields() {
+      const linked = Boolean(field("orderJobId")?.value);
+      field("customer").readOnly = linked;
+      field("orderRef").readOnly = linked;
+    }
+
+    function adoptTarget(latest, data) {
+      const { action, baseValues } = draft;
+      savedDrafts.delete(draftKey(draft));
+      const selectedLot = action === "ship" && data.productId === latest.productId ? data.lotId : "";
+      if (!open(action, action === "ship" ? { orderJobId: latest.jobId, productId: latest.productId, lotId: selectedLot } : { jobId: latest.jobId }, { fresh: true })) return;
+      const retained = action === "ship" ? ["quantity", "date", "purpose", "note"] : Object.keys(data).filter((name) => data[name] !== baseValues[name]);
+      retained.forEach((name) => { if (field(name)) field(name).value = data[name]; });
+      if (action === "schedule") field("stockQuantity").max = field("orderQuantity").value;
+      const reselectLot = action === "ship" && data.lotId && !selectedLot ? "製品が変わりました。出荷元ロットを確認してください。" : "";
+      status("#finished-stock-form-status", `最新情報を反映しました。入力内容を確認して記録してください。${reselectLot}`);
+      remember();
+    }
+
+    function reviewTarget(data, { confirm = false } = {}) {
+      const target = draftTarget(data);
+      if (!target) return true;
+      const { before, latest } = target;
+      const signature = targetSignature(draft.action, latest);
+      if (latest && !draft.reconfirmation && signature === targetSignature(draft.action, before)) return true;
+      if (latest && confirm && draft.reconfirmation?.signature === signature) {
+        adoptTarget(latest, data);
+        return false;
+      }
+      draft.reconfirmation = { signature };
+      let message = draft.action === "ship" ? "対象の受注が一覧から外れました。入力を保持しています。受注を選び直してください。" : "対象の案件が一覧から外れました。入力を保持しています。画面を閉じて最新の案件を確認してください。";
+      if (latest) {
+        const catalogProduct = product(latest.productId);
+        const productLabel = [catalogProduct?.code, latest.product || catalogProduct?.name || latest.productId].filter(Boolean).join(" ");
+        const destination = `${latest.customer} / ${latest.serialNo || latest.jobId} / ${productLabel}`;
+        let details = `注文残${count(latest.remainingQuantity)}丁・確保${count(latest.allocatedQuantity)}丁`;
+        if (draft.action === "schedule") {
+          const mode = latest.shipmentMode === "together" ? "一緒に出荷" : "在庫分を先に出荷";
+          details = `注文${count(latest.quantity)}丁・在庫出荷予定${count(scheduleStock(latest))}丁・${mode}・出荷予定日 ${latest.shipDate || "未定"}・完成予定日 ${latest.completionDate || "未定"}`;
+        }
+        if (draft.action === "completion") details = `完成予定日 ${latest.dueDate || "未定"}`;
+        message = `別の端末で対象が更新されました。最新は ${destination}、${details}です。「最新情報を反映する」で内容を確認してください。`;
+      }
+      status("#finished-stock-form-status", message, "error");
+      if (dialog.open) q("#finished-stock-form-status").scrollIntoView?.({ block: "nearest" });
+      remember(); controls();
+      return false;
+    }
+
     function remember() {
       if (!draft) return;
       const current = values();
@@ -196,18 +269,18 @@
       if (dialog?.open) dialog.close();
       return true;
     }
-    function open(action, data = {}) {
+    function open(action, data = {}, { fresh = false } = {}) {
       if (!usable()) return;
       const noteProduct = action === "note" ? product(data.productId) : null;
       if (action === "note" && !noteProduct) return;
-      let restored = action === "ship" ? unresolvedShipment(data.productId) : null;
+      let restored = action === "ship" && !fresh ? unresolvedShipment(data.productId) : null;
       if (restored) data = { ...restored.draft };
-      if (!restored && action === "ship" && !data.orderJobId && number(product(data.productId)?.availableQuantity) <= 0) {
-        const selected = (snapshot.orders || []).find((entry) => entry.productId === data.productId && entry.allocatedQuantity > 0);
+      if (!fresh && !restored && action === "ship" && !data.orderJobId && number(product(data.productId)?.availableQuantity) <= 0) {
+        const selected = (snapshot.orders || []).find((entry) => entry.productId === data.productId && entry.allocatedQuantity > 0 && !root.FinishedStockOrders.togetherShipmentIssue(entry));
         if (selected) data = { ...data, orderJobId: selected.jobId };
       }
       draft = { action, ...data }; attempt = null;
-      restored ||= savedDrafts.get(draftKey(draft));
+      if (!fresh) restored ||= savedDrafts.get(draftKey(draft));
       if (noteProduct) {
         draft.noteRevision = noteProduct.noteRevision || "";
         draft.originalNote = noteProduct.note || "";
@@ -217,15 +290,17 @@
         }
       }
       const p = snapshot.plans.find((entry) => entry.jobId === data.jobId);
-      const o = orderFor(data.jobId || data.orderJobId);
-      const production = (snapshot.productions || []).find((entry) => entry.jobId === data.jobId);
       const receipt = action === "receive";
       const scheduling = action === "schedule";
       const completing = action === "completion";
+      const targetId = restored?.values.orderJobId || data.jobId || data.orderJobId;
+      const o = (scheduling ? restored?.draft.target : restored?.draft.shipOrders?.[targetId]) || orderFor(targetId);
+      const production = restored?.draft.target || productionFor(data.jobId);
+      if (receipt && !p || scheduling && !o || completing && !production) return;
       const existingLot = lot(data.lotId);
       const qty = receipt ? p?.quantity : action === "ship" ? number(o ? Math.min(o.allocatedQuantity, existingLot?.remainingQuantity ?? o.allocatedQuantity) : Math.min(1, number(existingLot?.remainingQuantity ?? product(data.productId)?.availableQuantity))) : "";
       draft.jobVersion = scheduling ? o?.jobVersion : completing ? production?.jobVersion : p?.jobVersion;
-      draft.shipVersions = Object.fromEntries((snapshot.orders || []).map((entry) => [entry.jobId, entry.jobVersion]));
+      if (scheduling || completing) draft.target = scheduling ? o : production;
       text("#finished-stock-dialog-title", ACTIONS[action]);
       text("#finished-stock-dialog-kicker", noteProduct ? nameFor(noteProduct.id) : receipt ? `${nameFor(p.productId)} / ${p.serialNo || p.jobId}` : scheduling ? `${nameFor(o.productId)} / ${o.customer} / ${o.serialNo || o.jobId}` : action === "reverse" ? "原記録と取消理由を保存します" : "Tezoe 製品在庫");
       text("#finished-stock-form-description", noteProduct ? "" : action === "opening" ? "現物を数えて、追加する数量を入力してください。入力した数だけ現在庫に加算します。製造日や担当が分からない場合は空欄にできます。" : receipt ? "実際に製造が完了した在庫分を入庫します。製造日・製造担当はこのロットの記録に残ります。" : scheduling ? "実際の注文数量を保存します。在庫から出す数量は出荷済分を含めた累計です。製造数量は自動変更しないため、保存後に製造計画を調整してください。" : action === "ship" ? "実際に出荷する在庫分を記録します。受注を選ぶと、その受注の確保分から出庫します。出荷待ち一覧の出荷完了は別に記録してください。" : "取消を記録し、在庫数を元に戻します。出荷に使った入庫は、その出荷の取消後に取り消せます。");
@@ -251,9 +326,15 @@
           const relevantOrders = (snapshot.orders || []).filter((entry) => entry.productId === (data.productId || snapshot.products[0]?.id) && entry.remainingQuantity > 0);
           // Native selects clear values that have no option. Keep a previous
           // selection visible even when its lot/order was consumed by the write.
-          const previousLot = restored?.values.lotId, previousOrder = restored?.values.orderJobId;
+          const previousLot = restored?.values.lotId || data.lotId, previousOrder = restored?.values.orderJobId;
           if (previousLot && !relevant.some((entry) => entry.id === previousLot)) relevant.push(lot(previousLot) || { id: previousLot, lotNo: `${previousLot}（前回の選択）`, remainingQuantity: 0 });
-          if (previousOrder && !relevantOrders.some((entry) => entry.jobId === previousOrder)) relevantOrders.push({ jobId: previousOrder, customer: restored.values.customer, serialNo: `${restored.values.orderRef}（前回の選択）`, allocatedQuantity: 0 });
+          if (previousOrder && o) {
+            const index = relevantOrders.findIndex((entry) => entry.jobId === previousOrder);
+            if (index >= 0) relevantOrders[index] = o;
+            else relevantOrders.push(o);
+          }
+          if (o && targetId && !relevantOrders.some((entry) => entry.jobId === targetId)) relevantOrders.push(o);
+          draft.shipOrders = Object.fromEntries(relevantOrders.map((entry) => [entry.jobId, entry]));
           html += `<label class="field"><span>対象の受注</span><select name="orderJobId"><option value="">受注と紐付けない（未確保の在庫から）</option>${relevantOrders.map((entry) => `<option value="${escape(entry.jobId)}" ${entry.jobId === data.orderJobId ? "selected" : ""}>${escape(entry.customer)} / ${escape(entry.serialNo || entry.jobId)} / 確保 ${count(entry.allocatedQuantity)}丁</option>`).join("")}</select></label><label class="field"><span>出荷元ロット</span><select name="lotId"><option value="">自動（先に入庫したロットから）</option>${relevant.map((l) => `<option value="${escape(l.id)}" ${l.id === data.lotId ? "selected" : ""}>${escape(l.lotNo || l.id)} / ${count(l.remainingQuantity)}丁 / 製造 ${escape(date(l.productionDate))} / ${escape(names(l.producers) || "担当不明")}</option>`).join("")}</select></label>${inputField("customer", "出荷先・得意先", o?.customer || "", 'maxlength="160" required')}${inputField("orderRef", "注文番号・出荷管理番号", o?.serialNo || o?.jobId || "", 'maxlength="160" required')}<label class="field"><span>用途</span><select name="purpose"><option value="sale">販売用</option><option value="demo">デモ用</option></select></label>`;
         } else {
           html += `${inputField("lotNo", "ロット番号（任意）", "", 'maxlength="120"', "空欄の場合は自動採番します。")}${inputField("productionDate", "製造日", receipt ? today() : "", `type="date" max="${today()}" ${receipt ? "required" : ""}`)}${inputField("producers", "製造担当", receipt ? names(p?.producers) : "", `maxlength="240" ${receipt ? "required" : ""}`, receipt ? "複数の場合は「・」で区切って入力できます。" : "不明な場合は空欄にします。")}`;
@@ -261,32 +342,43 @@
       }
       if (!noteProduct) html += `<label class="field"><span>${action === "reverse" ? "取消理由" : "備考・登録理由"}</span><textarea name="note" rows="2" maxlength="800" ${["opening", "reverse"].includes(action) ? "required" : ""}></textarea></label>`;
       q("#finished-stock-form-fields").innerHTML = html;
+      draft.baseValues = values();
       if (noteProduct) field("note").value = draft.originalNote;
       if (restored) {
         for (const [name, value] of Object.entries(restored.values)) if (field(name)) field(name).value = value;
         attempt = restored.attempt;
-        draft = { ...restored.draft };
+        const { shipOrders } = draft;
+        draft = { ...restored.draft, shipOrders };
       }
-      status("#finished-stock-form-status", attempt?.unconfirmed ? "前回の記録が未確認です。入力を保持しています。「前回の記録を確認する」で同じ出荷の結果を確認してください。" : restored ? "前回の入力を復元しました。内容を確認して記録してください。" : "", attempt?.unconfirmed ? "error" : "");
+      if (action === "ship") updateLinkedFields();
+      status("#finished-stock-form-status", attempt?.unconfirmed ? "前回の記録が未確認です。入力を保持しています。「前回の記録を確認する」で結果を確認してください。" : restored ? "前回の入力を復元しました。内容を確認して記録してください。" : "", attempt?.unconfirmed ? "error" : "");
+      if (restored && !attempt?.unconfirmed) reviewTarget(values());
       controls();
-      if (options.openDialog) options.openDialog(dialog);
-      else dialog.showModal();
+      if (!dialog.open) {
+        if (options.openDialog) options.openDialog(dialog);
+        else dialog.showModal();
+      }
+      return true;
     }
 
     async function submit(event) {
       event.preventDefault();
-      if (pending || !permitted() || !draft || !attempt?.unconfirmed && !form.reportValidity()) return;
+      if (pending || !permitted() || !draft) return;
       const data = values();
+      const confirmingPrevious = attempt?.unconfirmed;
+      if (!confirmingPrevious && (!reviewTarget(data, { confirm: true }) || !form.reportValidity())) return;
+      const target = draftTarget(data);
       for (const name of ["quantity", "orderQuantity", "stockQuantity"]) if (data[name] !== undefined) data[name] = Number(data[name]);
       if (draft.action === "ship") {
-        if (data.orderJobId) data.jobVersion = draft.shipVersions[data.orderJobId];
+        if (data.orderJobId) data.jobVersion = target.latest?.jobVersion;
         else delete data.orderJobId;
       }
       const savingNote = draft.action === "note";
       const payload = savingNote ? { productId: draft.productId, note: data.note, expectedRevision: draft.noteRevision }
-        : attempt?.unconfirmed ? { ...attempt.payload } : { ...(draft.action === "completion" ? { completionOnly: true } : {}), ...data, ...(draft.jobId ? { jobId: draft.jobId, jobVersion: draft.jobVersion } : {}), ...(draft.eventId ? { eventId: draft.eventId } : {}) };
+        : confirmingPrevious ? { ...attempt.payload } : { ...(draft.action === "completion" ? { completionOnly: true } : {}), ...data, ...(draft.jobId ? { jobId: draft.jobId, jobVersion: target?.latest?.jobVersion ?? draft.jobVersion } : {}), ...(draft.eventId ? { eventId: draft.eventId } : {}) };
       const fingerprint = JSON.stringify([draft.action, payload]);
       if (!attempt || attempt.fingerprint !== fingerprint) attempt = { fingerprint, payload: { ...payload }, requestId: root.crypto.randomUUID(), expectedVersion: snapshot.version };
+      if (!confirmingPrevious) attempt.expectedVersion = snapshot.version;
       payload.requestId = attempt.requestId;
       if (!savingNote) payload.expectedVersion = attempt.expectedVersion;
       pending = true; revision += 1; controls();
@@ -308,12 +400,12 @@
         if (!savingNote) options.onMutation?.();
       } catch (error) {
         if (!permitted() || capturedClear !== clearRevision) return;
-        // A validation rejection is known not to have written. A transport
-        // failure must resolve the exact request before accepting another ship.
-        attempt.unconfirmed = draft.action === "ship" && error?.code !== "FINISHED_STOCK_INVALID" && !String(error?.message || error).includes("FINISHED_STOCK_INVALID:");
+        // Resolve the exact request before applying an updated destination or schedule.
+        const validationRejected = error?.code === "FINISHED_STOCK_INVALID" || String(error?.message || error).includes("FINISHED_STOCK_INVALID:");
+        attempt.unconfirmed = ["ship", "schedule", "completion"].includes(draft.action) && !validationRejected;
         const detail = errorMessage(error);
         attempt.noteConflict = savingNote && detail.includes("別の端末で製品の備考が更新");
-        const message = attempt.noteConflict ? "別の端末で備考が更新されました。必要な入力を控え、備考を開き直すと最新の内容を確認できます。" : `${savingNote ? "備考の保存" : "記録"}を確認できませんでした。入力を保持しています。${attempt.unconfirmed ? "「前回の記録を確認する」で同じ出荷の結果を確認してください。" : ""}${detail}`;
+        const message = attempt.noteConflict ? "別の端末で備考が更新されました。必要な入力を控え、備考を開き直すと最新の内容を確認できます。" : `${savingNote ? "備考の保存" : "記録"}を確認できませんでした。入力を保持しています。${attempt.unconfirmed ? "「前回の記録を確認する」で結果を確認してください。" : ""}${detail}`;
         status("#finished-stock-form-status", message, "error");
         status("#finished-stock-status", savingNote ? "備考の保存が未確認です。" : "記録が未確認です。入力画面から再試行できます。", "error");
         remember();
@@ -324,14 +416,13 @@
         pending = false; controls();
         if (queued && permitted()) {
           queued = false; await refresh();
-          if (draft && attempt && snapshot && !dirty) {
-            attempt.expectedVersion = snapshot.version;
-            const plan = draft.action === "receive" ? snapshot.plans.find((p) => p.jobId === draft.jobId) : draft.action === "schedule" ? orderFor(draft.jobId) : draft.action === "completion" ? (snapshot.productions || []).find((p) => p.jobId === draft.jobId) : null;
-            if (!attempt.unconfirmed && plan && plan.jobVersion !== draft.jobVersion && !snapshot.history.some((entry) => entry.requestId === attempt.requestId)) {
+          if (draft && attempt && snapshot && !dirty && !attempt.unconfirmed) {
+            const plan = draft.action === "receive" ? snapshot.plans.find((p) => p.jobId === draft.jobId) : null;
+            if (plan && plan.jobVersion !== draft.jobVersion && !snapshot.history.some((entry) => entry.requestId === attempt.requestId)) {
               draft.jobVersion = plan.jobVersion; attempt = null;
               status("#finished-stock-form-status", "案件の最新状況を読み込みました。入力した数量・製造日・製造担当を確認し、もう一度記録してください。", "error");
             }
-            if (draft.action === "ship" && !attempt?.unconfirmed && !snapshot.history.some((entry) => entry.requestId === attempt?.requestId)) draft.shipVersions = Object.fromEntries((snapshot.orders || []).map((entry) => [entry.jobId, entry.jobVersion]));
+            reviewTarget(values());
             remember();
           }
         }
@@ -389,13 +480,19 @@
       form.addEventListener("change", (event) => {
         if (attempt?.unconfirmed) return;
         if (event.target.name === "orderJobId" && draft?.action === "ship") {
-          const selected = orderFor(event.target.value);
-          if (selected) { field("customer").value = selected.customer; field("orderRef").value = selected.serialNo || selected.jobId; field("quantity").value = selected.allocatedQuantity; }
+          const selected = draft.shipOrders[event.target.value];
+          field("customer").value = selected?.customer || "";
+          field("orderRef").value = selected?.serialNo || selected?.jobId || "";
+          if (selected) field("quantity").value = selected.allocatedQuantity;
+          updateLinkedFields();
+          draft.reconfirmation = null;
+          status("#finished-stock-form-status", "");
+          controls();
         }
         if (event.target.name === "productId" && draft?.action === "ship") {
-          const previous = values(); draft.productId = previous.productId;
+          const previous = values();
           savedDrafts.delete(draftKey(draft));
-          open("ship", { productId: previous.productId });
+          open("ship", { productId: previous.productId }, { fresh: true });
           ["customer", "orderRef", "quantity", "date", "note", "purpose"].forEach((name) => { if (field(name)) field(name).value = previous[name]; });
         }
       });

@@ -3,21 +3,22 @@ var CASTING_STOCK_HEADERS_ = ["記録ID", "内容JSON"];
 var CASTING_STOCK_START_ = "開始";
 var CASTING_STOCK_FIXED_START_ = "開始（1・2階）";
 
-function getCastingInventory() {
+function getCastingInventory(input) {
   requireWorkerAccess_();
+  var opId = input ? input.opId : undefined;
   var ledger = readCastingLedger_();
-  if (ledger && ledger.seed.fixedStorageFrom === undefined) {
+  if (ledger && ledger.seed.fixedStorageFrom === undefined && opId === undefined) {
     ledger = withDocumentLock_(function () {
       requireWorkerAccess_();
       return enableCastingFixedStorage_(readCastingLedger_());
     });
   }
-  if (ledger) return CastingStock.project(ledger.seed, ledger.events);
+  if (ledger) return CastingStock.project(ledger.seed, ledger.events, opId);
   var source = readCastingInventorySource_();
   var preview = CastingStock.project(Object.assign({}, source, {
     initializedAt: new Date().toISOString(),
     fixedStorageFrom: 0,
-  }), []);
+  }), [], opId);
   return Object.assign({}, preview, {
     initialized: false,
     initializedAt: "",

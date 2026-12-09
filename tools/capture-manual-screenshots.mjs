@@ -283,7 +283,7 @@ try {
     let job=await api.saveJob({id:'SAMPLE-T03',requestId:'manual-stock-only-job',customer:'見本医科',product:'Tezoe スタンツェ 直・上向',productCode:'26001',quantity:1,stockPlannedQuantity:0,serialNo:'見本-T03',dueDate:'2026-11-03'});
     await api.saveFinishedStockSchedule({requestId:'manual-stock-only-schedule',expectedVersion:(await api.getFinishedStock()).version,jobId:job.id,jobVersion:job.version,orderQuantity:2,stockQuantity:2,shipmentMode:'split',shipDate:'2026-10-30'});
     job=await api.saveJob({...job,requestId:'manual-stock-only-zero',quantity:0});
-    await api.shipFinishedStock({requestId:'manual-stock-only-ship',expectedVersion:(await api.getFinishedStock()).version,productId:'26001',orderJobId:job.id,jobVersion:job.version,quantity:2,date:'2026-10-30',purpose:'sale'});
+    await api.shipFinishedStock({requestId:'manual-stock-only-ship',expectedVersion:(await api.getFinishedStock()).version,productId:'26001',orderJobId:job.id,jobVersion:job.version,customer:job.customer,orderRef:job.serialNo,quantity:2,date:'2026-10-30',purpose:'sale'});
     await refreshData(); await finishedStockUi.refresh();
   });
   await shot('stock-only','.material-panel:has(#finished-stock-order-rows)','全数在庫で出荷し製造総数が0の受注は受注履行完了');

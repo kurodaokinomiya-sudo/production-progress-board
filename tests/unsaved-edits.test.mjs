@@ -584,17 +584,24 @@ test("削除失敗は一覧へ戻し、復元も即時表示と失敗時のロ�
   const h = harness();
   h.ui.openOrderDialog(h.job);
   const deleting = h.ui.deleteOrder();
-  h.calls.deferred[0].reject(new Error("stale version"));
+  h.calls.deferred[0].reject(new Error("offline"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ ...h.calls.saves[1] }, { ...h.calls.saves[0], reconcileOnly: true });
+  h.calls.deferred[1].resolve(null);
   await deleting;
   assert.equal(Boolean(h.ui.state.jobs[0].archived), false);
-  assert.match(h.calls.toast.at(-1).message, /一覧に戻しました/);
+  assert.match(h.calls.toast.at(-1).message, /削除は反映されていません/);
   const archived = { ...h.job, archived: true, version: 3 };
   h.ui.state.jobs = [archived];
   const restoring = h.ui.restoreDeletedOrder(archived);
   assert.equal(h.ui.state.jobs[0].archived, false);
-  h.calls.deferred[1].reject(new Error("offline"));
+  h.calls.deferred[2].reject(new Error("offline"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual({ ...h.calls.saves[3] }, { ...h.calls.saves[2], reconcileOnly: true });
+  h.calls.deferred[3].reject(new Error("offline"));
   await restoring;
   assert.equal(h.ui.state.jobs[0].archived, true);
+  assert.match(h.calls.toast.at(-1).message, /復元結果を確認できません/);
 });
 
 test("初回ロード失敗は再試行を出し、成功後に読み込み画面を外す", async () => {

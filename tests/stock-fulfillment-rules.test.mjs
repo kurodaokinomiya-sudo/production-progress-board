@@ -76,13 +76,13 @@ test("reversal removes linked shipment eligibility and a replacement uses its ef
   const h = fixture();
   h.mutate("reverse", { eventId: h.events.at(-1).id, date: "2026-10-21", note: "出荷取消" });
   assert.equal(stock.fulfillment(h.order, h.events), null);
-  h.mutate("ship", { productId: "26001", quantity: 5, date: "2026-10-22", orderJobId: h.order.id, jobVersion: 1, purpose: "sale" });
+  h.mutate("ship", { productId: "26001", quantity: 5, date: "2026-10-22", orderJobId: h.order.id, jobVersion: 1, customer: h.order.customer, orderRef: "F03", purpose: "sale" });
   assert.deepEqual(copy(stock.fulfillment(h.order, h.events)), { ...fulfilled, date: "2026-10-22" });
 });
 
 test("the completion date is the latest effective shipment day, including backdated append order", () => {
   const h = fixture({ shipped: 3 });
-  h.mutate("ship", { productId: "26001", quantity: 2, date: "2026-10-19", orderJobId: h.order.id, jobVersion: 1, purpose: "sale" });
+  h.mutate("ship", { productId: "26001", quantity: 2, date: "2026-10-19", orderJobId: h.order.id, jobVersion: 1, customer: h.order.customer, orderRef: "F03", purpose: "sale" });
   assert.deepEqual(copy(stock.fulfillment(h.order, h.events)), fulfilled);
 });
 

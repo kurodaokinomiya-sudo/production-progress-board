@@ -211,6 +211,7 @@ function savePolishingMovement(input) {
     var now = new Date().toISOString();
     var columns = {};
     APP.JOB_HEADERS.forEach(function(header, index) { columns[header] = index; });
+    var stockEvents;
     var updates = input.items.map(function(item) {
       var row = rowsById.get(item.id);
       if (!row) throw new Error("案件が見つかりません。画面を更新してください。");
@@ -222,7 +223,7 @@ function savePolishingMovement(input) {
         return { job: job, event: prior, previousVersion: item.version };
       }
       if (job.archived) throw new Error("削除済みの案件は研磨更新できません。");
-      if (job.shippingStatus === "shipped") throw new Error("出荷済みの案件は研磨更新できません。");
+      if (job.shippingStatus === "shipped") throw new Error("出荷済みの案件は研磨更新できません。完成品リストで出荷を再開してから研磨を更新してください。");
       if (Number(item.version) !== Number(job.version || 0)) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
       var resetFinishing = input.action === "send" || input.action === "undo-return" ||
         input.action === "return" && job.stages.finish.status === "done" && !finalFinishingReady_(job);
@@ -246,6 +247,7 @@ function savePolishingMovement(input) {
       if (input.action === "undo-return") event.returnRequestId = item.returnRequestId;
       polishing.history.push(event);
       if (dated) validatePolishingDates_(polishing);
+      var previous = { quantity: job.quantity, polishing: job.polishing, stages: { finish: { status: job.stages.finish.status } } };
       job.polishing = polishing;
       var previousFinishStatus = job.stages.finish.status;
       if (resetFinishing) {
@@ -253,6 +255,10 @@ function savePolishingMovement(input) {
         job.shippingStatus = "not_ready";
       }
       job.stages.finish.status = attachmentFinishStatus_(job.stages.finish.status, polishing, job.shippingStatus);
+      if (typeof FinishedStock !== "undefined" && FinishedStock.needsJobValidation(job)) {
+        if (!stockEvents) stockEvents = readFinishedStockEventsIfPresent_();
+        FinishedStock.validateReceivedFinishing(job, previous, stockEvents);
+      }
       job.updatedAt = now;
       job.version = event.resultVersion;
       var rawRow = row._rawValues.slice();

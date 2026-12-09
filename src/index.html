@@ -522,6 +522,7 @@
         <div class="dialog-body">
           <input type="hidden" name="id"><input type="hidden" name="version">
           <section class="edit-recovery" data-edit-recovery="order-form" aria-label="他端末との更新内容を確認" hidden></section>
+          <div id="order-duplicate-warning" aria-live="polite"></div>
           <section class="form-section"><h3>注文情報</h3><div class="form-grid">
             <label class="field floating-field"><span>得意先 <b aria-hidden="true">必須</b></span><input name="customer" required aria-required="true" placeholder=" " autocomplete="off" aria-describedby="order-customer-help"><small id="order-customer-help" data-error-for="customer">注文元の名称</small></label>
             <label class="field floating-field"><span>品名 <b aria-hidden="true">必須</b></span><input name="product" required aria-required="true" placeholder=" " autocomplete="off" aria-describedby="order-product-help"><small id="order-product-help" data-error-for="product">製作する品名</small></label>
@@ -685,7 +686,7 @@
     <dialog class="app-dialog intake-editor-dialog intake-dialog" id="intake-dialog" aria-labelledby="intake-dialog-title">
       <form method="dialog" class="dialog-shell" id="intake-form">
         <header class="dialog-header"><div><p class="dialog-kicker">読取結果</p><h2 id="intake-dialog-title">内容を確認</h2></div><button class="icon-button" type="button" data-action="close-intake-dialog" aria-label="確認画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
-        <div class="dialog-body"><input type="hidden" name="intakeId"><div class="source-preview" id="intake-source-preview"></div><div class="intake-learning-feedback" id="intake-learning-feedback" role="status" hidden></div><div class="form-grid" id="intake-fields"></div><div id="intake-duplicate-warning" aria-live="polite"></div>
+        <div class="dialog-body"><input type="hidden" name="intakeId"><div class="source-preview" id="intake-source-preview"></div><div class="intake-learning-feedback" id="intake-learning-feedback" role="status" hidden></div><p id="intake-approval-recovery" role="status" hidden></p><div class="form-grid" id="intake-fields"></div><div id="intake-duplicate-warning" aria-live="polite"></div>
           <fieldset class="intake-learning-options"><legend>次回の取込に使う</legend><label class="bulk-check"><input type="checkbox" name="learnProduct" checked>この製品の修正を次回にも使う</label><p>修正がなくても、確認した品名・製品番号・全長・型・刃幅・大分類を記録します。次回の自動読取で一致すればAIを省略します。数量・納期・連番は記憶しません。</p><label class="bulk-check"><input type="checkbox" name="learnNote">備考の追記も製品共通の内容として覚える</label></fieldset>
           <div class="intake-delete-confirm" data-intake-delete-confirm hidden><p role="status"></p><div class="dialog-actions"><div class="confirm-swipe" aria-hidden="true"><span>スライドして確定</span><span class="confirm-swipe-thumb"><svg><use href="#icon-chevron"></use></svg></span></div><button class="button button-quiet" type="button" data-action="cancel-intake-delete">キャンセル</button><button class="button button-danger" type="button" data-action="confirm-intake-delete">削除する</button></div></div>
         </div>
@@ -808,7 +809,7 @@
     <script src="intake-learning.js" defer data-inline="intake-learning"></script>
     <script src="pdf-intake-text.js" defer data-inline="pdf-intake-text"></script>
     <dialog class="app-dialog finished-stock-dialog" id="finished-stock-dialog" aria-labelledby="finished-stock-dialog-title">
-      <form class="dialog-shell" id="finished-stock-form">
+      <form class="dialog-shell" id="finished-stock-form" autocomplete="off">
         <header class="dialog-header"><div><p class="dialog-kicker" id="finished-stock-dialog-kicker">Tezoe 製品在庫</p><h2 id="finished-stock-dialog-title">在庫を記録</h2></div><button class="icon-button" type="button" data-stock-close aria-label="在庫の入力を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
         <div class="dialog-body"><p id="finished-stock-form-description"></p><div class="form-grid" id="finished-stock-form-fields"></div><p id="finished-stock-form-status" class="material-status" role="status" aria-live="polite"></p></div>
         <footer class="dialog-footer"><button class="button button-quiet" type="button" data-stock-close>閉じる</button><button class="button button-primary" type="submit" id="finished-stock-submit">記録する</button></footer>

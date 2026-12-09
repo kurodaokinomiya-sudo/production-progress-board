@@ -154,6 +154,47 @@ test("loss immediately after the job commit cannot authorize another device's le
   assertMaterial(c, 2);
 });
 
+test("a refreshed queue can recover the original six-piece approval inside a batch", async () => {
+  const h = await sheetsFixture(files), c = h.context;
+  const candidate = addCandidate(c, "recover-six", materialOrder("QA-RECOVER-SIX", { quantity: 4 }));
+  const other = addCandidate(c, "other-pending", learningOrder("QA-OTHER-APPROVAL"));
+  const first = approveRequest(c, candidate, { quantity: 6, specLength: "18cm", note: "製品共通の検品指定" },
+    { learnProduct: true, learnNote: true, editedFields: ["specLength"] });
+  failOnce(h, "afterWrite", entry => entry.name === c.APP.SHEETS.JOBS);
+  assert.throws(() => c.approveIntake(first), /synthetic interruption/);
+  assertMaterial(c, 6);
+  const refreshed = c.readIntake_({ pendingOnly: true, includeApprovalRecovery: true }).find(item => item.id === candidate.id);
+  assert.equal(refreshed.parsed.quantity, 4);
+  assert.equal(refreshed.parsed._approval, undefined);
+  assert.equal(refreshed.approvalRecovery.order.quantity, 6);
+  assert.equal(refreshed.approvalRecovery.order.specLength, "18cm");
+  assert.equal(refreshed.approvalRecovery.learnNote, true);
+
+  const resume = { intakeId: candidate.id, resumeApproval: true };
+  assert.equal(c.approveIntake({ ...resume, order: { quantity: 11 } }).code, "INTAKE_APPROVAL_CONFLICT");
+  assert.equal(c.approveIntake({ intakeId: other.id, resumeApproval: true }).code, "INTAKE_APPROVAL_CONFLICT");
+  assert.equal(c.rejectIntakes({ intakeIds: [candidate.id] }).errors.length, 1);
+  const editor = c.requireEditorAccess_;
+  c.requireEditorAccess_ = () => { throw Error("EDITOR_REQUIRED: 編集権限が必要です。"); };
+  assert.throws(() => c.approveIntake(resume), /EDITOR_REQUIRED/);
+  c.requireEditorAccess_ = () => ({ ...editor(), email: "later-editor@example.com" });
+  const result = c.approveIntakes({ items: [resume, approveRequest(c, other)] });
+  assert.deepEqual([...result.errors], []);
+  assert.equal(result.items[0].job.quantity, 6);
+  assert.equal(result.items[1].job.quantity, 2);
+  const [rule] = c.getIntakeLearningRules().rules;
+  assert.equal(rule.target.specLength, "18cm");
+  assert.equal(rule.note, first.order.note);
+  assert.equal(c.approveIntake(resume).id, result.items[0].job.id);
+  for (const [action, target] of [["job.create", result.items[0].job.id], ["intake.approve", candidate.id], ["intake.learning.update", rule.key]]) {
+    const records = audit(c, action, target);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].actor, "synthetic@example.com");
+  }
+  assertMaterial(c, 6);
+  assert.equal(c.readIntake_({ pendingOnly: true, includeApprovalRecovery: true }).length, 0);
+});
+
 for (const timing of ["beforeWrite", "afterWrite"]) {
   test(`approval repairs an interrupted learning row (${timing}) exactly once`, async () => {
     const h = await sheetsFixture(files), c = h.context;
@@ -176,13 +217,14 @@ for (const timing of ["beforeWrite", "afterWrite"]) {
     assert.equal(h.state.writes, writes);
   });
 
-  test(`approval repairs a missing audit after status was committed (${timing})`, async () => {
+  test(`approval keeps recovery visible until its audit is complete (${timing})`, async () => {
     const h = await sheetsFixture(files), c = h.context;
     const candidate = addCandidate(c, "approved-no-response", materialOrder("QA-AUDIT"));
     const request = approveRequest(c, candidate);
     failOnce(h, timing, entry => entry.name === c.APP.SHEETS.LOG && entry.rows[0][1] === "intake.approve");
     assert.throws(() => c.approveIntake(request), /synthetic interruption/);
-    assert.equal(c.readIntake_()[0].status, "approved");
+    assert.equal(c.readIntake_()[0].status, "pending");
+    assert.equal(c.readIntake_({ pendingOnly: true, includeApprovalRecovery: true })[0].approvalRecovery.order.quantity, 2);
     assert.equal(audit(c, "intake.approve", candidate.id).length, Number(timing === "afterWrite"));
     assert.equal(c.approveIntake({ ...request, order: { ...request.order, quantity: 9 } }).code, "INTAKE_APPROVAL_CONFLICT");
     const saved = c.approveIntake(request);

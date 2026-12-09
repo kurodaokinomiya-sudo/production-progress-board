@@ -286,7 +286,7 @@ class AppsScriptApi {
   savePolishingRates(payload) { return this.call("savePolishingRates", payload); }
   refreshProductMaster() { return this.call("refreshProductMaster"); }
   getMaterialInventory() { return this.call("getMaterialInventory"); }
-  getCastingInventory() { return this.call("getCastingInventory"); }
+  getCastingInventory(payload) { return this.call("getCastingInventory", payload); }
   getCastingInventoryHistory(partId) { return this.call("getCastingInventoryHistory", partId); }
   startCastingInventory(payload) { return this.call("startCastingInventory", payload); }
   saveCastingInventoryChange(payload) { return this.call("saveCastingInventoryChange", payload); }
@@ -440,12 +440,12 @@ class MockApi {
     };
   }
 
-  async getCastingInventory() {
+  async getCastingInventory({ opId } = {}) {
     if (!canWork() || state.accessRevoked) throw new Error("作業権限が必要です。");
     const saved = this.read().castingInventory;
-    if (saved) return CastingStock.project(this.castingLedgerSeed(saved), saved.events);
+    if (saved) return CastingStock.project(this.castingLedgerSeed(saved), saved.events, opId);
     const source = this.castingSource();
-    const preview = CastingStock.project({ ...source, initializedAt: new Date().toISOString(), fixedStorageFrom: 0 }, []);
+    const preview = CastingStock.project({ ...source, initializedAt: new Date().toISOString(), fixedStorageFrom: 0 }, [], opId);
     return { ...preview, initialized: false, initializedAt: "", sourceRevision: source.sourceRevision,
       openingOrders: preview.orders, orders: [], revision: 0 };
   }
@@ -618,8 +618,17 @@ class MockApi {
 
   async getIntakeSnapshot() {
     const aiImport = await fetch("/api/local/ai-status").then((response) => response.ok ? response.json() : { ready: false }).catch(() => ({ ready: false }));
-    const intake = (this.read().intake || []).filter((item) => (item.status || "pending") === "pending");
-    intake.forEach((item) => { if (item.parsed) delete item.parsed._approval; });
+    const data = this.read();
+    const linked = new Set(data.jobs.filter((job) => job.sourceType === "intake").map((job) => job.sourceRef));
+    const intake = (data.intake || []).filter((item) => (item.status || "pending") === "pending");
+    intake.forEach((item) => {
+      const receipt = item.parsed?._approval;
+      if (linked.has(item.id) && receipt && !receipt.audited && !receipt.legacy) {
+        const recovery = IntakeDuplicates.approvalFromSignature(receipt.signature);
+        if (recovery) item.approvalRecovery = recovery;
+      }
+      if (item.parsed) delete item.parsed._approval;
+    });
     return { intake, aiImport };
   }
 
@@ -707,8 +716,12 @@ class MockApi {
     const previous = index >= 0 ? data.jobs[index] : null;
     if (!previous && Number(payload.version || 0) > 0) throw new Error("案件が見つかりません。画面を更新してください。");
     if (previous?.archived) throw new Error("削除済みの案件は更新できません。");
-    if (previous && Number(previous.version || 0) !== Number(payload.version || 0)) throw new Error("別の端末で先に更新されています。画面を更新してください。");
+    if (previous && Number(previous.version || 0) !== Number(payload.version || 0)) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
     payload.stockPlannedQuantity = validateFinishedStockPlan(payload, previous, data.finishedStockEvents || []);
+    if (!previous && globalThis.IntakeDuplicates) {
+      const duplicate = IntakeDuplicates.inspectManual(payload, data.jobs);
+      if (duplicate.matches.length && !IntakeDuplicates.decisionAccepted(duplicate, payload.duplicateDecision)) return { code: "JOB_DUPLICATE", ...duplicate };
+    }
     if (previous && globalThis.FinishedStock?.needsJobValidation(payload, previous) && previous.shippingStatus !== "shipped" && payload.shippingStatus === "shipped") {
       FinishedStock.validateShipmentCompletion(payload, previous, data.jobs, data.finishedStockEvents || []);
     }
@@ -776,6 +789,7 @@ class MockApi {
     }
     delete saved.productLabelRule;
     delete saved.requestId;
+    delete saved.duplicateDecision;
     delete saved.materialsJson;
     delete saved.finishedStockEvents;
     delete saved.castingInventory;
@@ -806,7 +820,7 @@ class MockApi {
       const shippingStatus = payload.shippingStatus || previous.shippingStatus || "not_ready";
       if (!canEdit() && shippingStatus !== (previous.shippingStatus || "not_ready")) throw new Error("出荷状態を更新するには編集権限が必要です。");
       return this.saveJobUnlocked({ ...previous, stages: { ...previous.stages, ...payload.stages }, shippingStatus, requestId: payload.requestId,
-        _processSaveJsonRaw: payload.requestId ? JSON.stringify({ requestId: payload.requestId, identity }) : previous._processSaveJsonRaw || "" }, { processOnly: true });
+        _processSaveJsonRaw: payload.requestId ? JSON.stringify({ ...previousSave, requestId: payload.requestId, identity }) : previous._processSaveJsonRaw || "" }, { processOnly: true });
     };
     if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, commit);
     return commit();
@@ -831,7 +845,8 @@ class MockApi {
         if (previous.action !== payload.action || previous.quantity !== item.quantity || (previous.requestedDate || "") !== (payload.date || "") || (previous.returnRequestId || "") !== (item.returnRequestId || "")) throw new Error("研磨更新の再試行内容が異なります。");
         return job;
       }
-      if (job.archived || job.shippingStatus === "shipped") throw new Error("研磨を更新できる案件が見つかりません。");
+      if (job.archived) throw new Error("研磨を更新できる案件が見つかりません。");
+      if (job.shippingStatus === "shipped") throw new Error("出荷済みの案件は研磨更新できません。完成品リストで出荷を再開してから研磨を更新してください。");
       if (Number(job.version || 0) !== item.version) throw new Error("別の端末で先に更新されています。数量を確認して選択し直してください。");
       const counts = polishingCounts(job);
       const lastReturn = latestPolishingReturn(job);
@@ -846,7 +861,9 @@ class MockApi {
       polishing.history.push({ requestId: payload.requestId, action: payload.action, quantity: item.quantity, at: movementAt || now, resultVersion: version,
         ...(movementAt ? {requestedDate:payload.date,recordedAt:now} : {}), ...(payload.action === "undo-return" ? {returnRequestId:item.returnRequestId} : {}) });
       if (movementAt) validatePolishingDates(polishing);
-      return { ...jobAfterPolishingMovement(job, polishing, payload.action), version, updatedAt: now };
+      const next = jobAfterPolishingMovement(job, polishing, payload.action);
+      globalThis.FinishedStock?.validateReceivedFinishing(next, job, data.finishedStockEvents || []);
+      return { ...next, version, updatedAt: now };
     });
     const action = `job.polishing.${payload.action}`;
     const logs = data.logs || [];
@@ -927,12 +944,23 @@ class MockApi {
       const data = this.read();
       const job = data.jobs.find((entry) => entry.id === payload.id);
       if (!job) throw new Error("案件が見つかりません。画面を更新してください。");
+      const receipts = JSON.parse(job._processSaveJsonRaw || "{}");
+      const archived = payload.archived === true;
+      if (payload.requestId && receipts.archive?.requestId === payload.requestId) {
+        if (receipts.archive.version !== Number(payload.version) || receipts.archive.archived !== archived) {
+          throw new Error("同じリクエストIDで異なる削除・復元は保存できません。");
+        }
+        if (job.archived !== archived) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
+        return { ...job };
+      }
+      if (payload.reconcileOnly === true) return null;
       if (Number(job.version || 0) !== Number(payload.version || 0)) {
         throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
       }
-      const archived = payload.archived === true;
       if (archived && polishingCounts(job).outstanding > 0) throw new Error("研磨に出した分が未返却のため削除できません。");
-      const saved = { ...job, archived, updatedAt: new Date().toISOString(), version: Number(job.version || 0) + 1 };
+      receipts.archive = payload.requestId ? { requestId: payload.requestId, version: Number(payload.version), archived } : null;
+      const saved = { ...job, archived, updatedAt: new Date().toISOString(), version: Number(job.version || 0) + 1,
+        _processSaveJsonRaw: JSON.stringify(receipts) };
       const reversal = job.archived && !archived && globalThis.FinishedStock?.fulfillmentReversals([saved], data.finishedStockEvents || [])[job.id];
       Object.assign(job, reversal ? FinishedStock.reopenFulfilledJob(saved) : saved);
       if (reversal) delete job.customerShipmentQuantity;
@@ -1085,14 +1113,14 @@ class MockApi {
     const errors = [];
     const seen = new Set();
     const prepared = requests.map((request) => {
-      const { intakeId, order: inputOrder, duplicateDecision, candidateRevision } = request || {};
+      const { intakeId, order: inputOrder, duplicateDecision, candidateRevision, resumeApproval } = request || {};
       const candidate = data.intake.find((item) => item.id === intakeId);
       const sibling = candidate?.sourceRef && data.intake.some((item) => item.id !== intakeId && item.sourceRef === candidate.sourceRef && item.sourceType === candidate.sourceType);
       const legacy = candidate?.sourceRef && data.jobs.find((job) => job.sourceType === candidate.sourceType && job.sourceRef === candidate.sourceRef);
       const existing = data.jobs.find((job) => job.sourceType === "intake" && job.sourceRef === intakeId) || (!sibling && legacy);
-      const order = IntakeDuplicates.approvalOrder(inputOrder, candidate?.parsed);
-      const choices = IntakeDuplicates.approvalChoices(request || {});
       const receipt = candidate?.parsed?._approval;
+      const recovery = resumeApproval === true && existing?.sourceType === "intake" && existing.sourceRef === intakeId && receipt && !receipt.legacy &&
+        IntakeDuplicates.approvalFromSignature(receipt.signature);
       let message = seen.has(intakeId) ? "同じ候補が重複しています。" : "";
       seen.add(intakeId);
       if (!candidate || !["pending", "approved"].includes(candidate.status || "pending")) message ||= "この候補は処理済みか、見つかりません。";
@@ -1103,6 +1131,12 @@ class MockApi {
         errors.push({ intakeId, code: "INTAKE_CHANGED", message: INTAKE_CHANGED_MESSAGE });
         return null;
       }
+      if (resumeApproval === true && (!recovery || Object.keys(request).some((key) => key !== "intakeId" && key !== "resumeApproval"))) {
+        errors.push({ intakeId, code: "INTAKE_APPROVAL_CONFLICT", message: IntakeDuplicates.approvalConflictMessage });
+        return null;
+      }
+      const order = IntakeDuplicates.approvalOrder(recovery ? recovery.order : inputOrder, recovery ? undefined : candidate?.parsed);
+      const choices = IntakeDuplicates.approvalChoices(recovery || request || {});
       if (!message) message = typeof order.quantity === "boolean" ? "数量を原本と確認し、1以上の整数で入力してください。" : bulkOrderError(order);
       const signature = IntakeDuplicates.approvalSignature(order, choices);
       const normalized = { ...order, ...inferOrderMetadata(order.product, order) };
@@ -1153,8 +1187,9 @@ class MockApi {
       data.logs.push({ action: "intake.approve", entityId: intakeId, timestamp: now, detail: { jobId: job.id, requestId } });
       if (!existing && duplicate.matches.length) data.logs.push({ action: "intake.add_separate", entityId: intakeId, timestamp: now, detail: { jobId: job.id, decision: "add_separate", matches: duplicate.matches, duplicateSignature: duplicate.duplicateSignature, requestId } });
       let learningNotice = "";
-      if (!existing && choices.learnProduct && globalThis.IntakeLearning?.remember) {
-        const learned = globalThis.IntakeLearning.remember({ rules: learningRules, parsed: candidate.parsed || {}, order: job, intakeId, includeNote: choices.learnNote, editedFields: choices.editedFields, updatedAt: now });
+      const resumedLearning = existing && candidate.parsed?._approval && !candidate.parsed._approval.legacy && !candidate.parsed._approval.learningDone;
+      if ((!existing || resumedLearning) && choices.learnProduct && globalThis.IntakeLearning?.remember) {
+        const learned = globalThis.IntakeLearning.remember({ rules: learningRules, parsed: candidate.parsed || {}, order: existing ? order : job, intakeId, includeNote: choices.learnNote, editedFields: choices.editedFields, updatedAt: now });
         learningRules = learned.rules || learningRules;
         learningNotice = learned.message || "";
       }
@@ -1358,12 +1393,12 @@ async function openStockOrder(id) {
   openOrderDialog(job);
 }
 
-function validateFinishedStockPlan(job, previous = null, events = []) {
+function validateFinishedStockPlan(job, previous = null, events = null) {
   const raw = job.stockPlannedQuantity ?? previous?.stockPlannedQuantity ?? 0;
   const quantity = raw === "" ? 0 : typeof raw === "boolean" ? NaN : Number(raw);
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > Number(job.quantity || 0)) throw new Error("在庫予定は製造数量以内の0以上の整数で入力してください。");
   if (globalThis.FinishedStock) {
-    try { FinishedStock.validateJob({ ...job, stockPlannedQuantity: quantity }, previous, events); }
+    try { FinishedStock.validateJob({ ...job, polishing: previous?.polishing ?? job.polishing, stockPlannedQuantity: quantity }, previous, events); }
     catch (error) { throw new Error(String(error.message || error).replace(/FINISHED_STOCK_INVALID:\s*/g, "")); }
   }
   else if (quantity > 0) throw new Error("Tezoe製品在庫を読み込み直してください。");
@@ -4720,12 +4755,13 @@ function renderIntake() {
     return;
   }
   container.innerHTML = state.intake.map((item) => {
-    const parsed = item.parsed || {};
+    const recovery = item.approvalRecovery;
+    const parsed = recovery?.order || item.parsed || {};
     const confidence = Math.round(Number(item.confidence || 0) * 100);
     return `<article class="intake-card">
       <div class="intake-card-head"><div><strong>${escapeHtml(item.subject || item.sourceRef || "注文情報")}</strong><p>${escapeHtml(item.sender || (item.sourceType === "text" ? "本文の貼り付けから取込" : "画像からの取込"))} · ${formatDateTime(item.receivedAt)}</p></div><div><span class="source-chip">${item.sourceType === "text" ? "貼り付け" : item.sourceType === "email" ? "メール" : "画像"}</span> <span class="confidence-chip" data-tone="${item.parsed?._ai || item.parsed?._memory ? "warning" : confidence >= 75 ? "success" : "warning"}">${item.parsed?._memory ? "AIなし・要確認" : item.parsed?._ai ? "AI・要確認" : `読取 ${confidence}%`}</span></div></div>
       <dl class="parsed-preview"><div><dt>得意先</dt><dd>${escapeHtml(parsed.customer || "未読取")}</dd></div><div><dt>品名</dt><dd>${escapeHtml(parsed.product || "未読取")}</dd></div><div><dt>大分類</dt><dd>${escapeHtml(parsed.category || classifyProductCategory(parsed.product) || "要確認")}</dd></div><div><dt>納期</dt><dd>${escapeHtml(parsed.dueDate || "未読取")}</dd></div><div><dt>数量</dt><dd>${escapeHtml(parsed.quantity || "未読取")}</dd></div></dl>
-      <button class="button button-secondary" type="button" data-intake-id="${escapeHtml(item.id)}">内容を確認する</button>
+      <button class="button button-secondary" type="button" data-intake-id="${escapeHtml(item.id)}">${recovery ? "再開する内容を確認" : "内容を確認する"}</button>
     </article>`;
   }).join("");
 }
@@ -5618,6 +5654,10 @@ function openOrderDialog(job = null) {
   form._baseFields = orderEditFields(form);
   form._editJob = structuredClone(baseValue);
   form._saveAttempt = draft?.saveAttempt || null;
+  form._duplicateDecision = draft?.order.duplicateDecision || null;
+  form._orderDuplicate = draft?.duplicate || null;
+  const duplicateWarning = qs("#order-duplicate-warning");
+  if (duplicateWarning) duplicateWarning.innerHTML = orderDuplicateMarkup(form._orderDuplicate);
   showEditRecovery(form, null);
   if (draft?.failureKind === "conflict") {
     const mine = Object.fromEntries(Object.keys(form._baseFields).map(key => [key, draft.values[key] ?? ""]));
@@ -5637,6 +5677,12 @@ function openOrderDialog(job = null) {
   } else if (draft) {
     Object.entries(draft.values).forEach(([name, value]) => restoreOrderInput(form, name, value, draft.autoFields));
     form.elements.id.value = draft.order.id;
+    // A sync may already include the saved row. Retry the request as sent,
+    // including the metadata captured before the server created that row.
+    form.dataset.createdAt = draft.order.createdAt || "";
+    form.dataset.sourceType = draft.order.sourceType || "manual";
+    form.dataset.sourceRef = draft.order.sourceRef || "";
+    form.dataset.shippingStatus = draft.order.shippingStatus || "not_ready";
     form._labelRulesBase = structuredClone(draft.labelRulesBase);
     form._labelKeywordsBase = draft.labelKeywordsBase;
     form._productBase = draft.productBase;
@@ -5649,7 +5695,9 @@ function openOrderDialog(job = null) {
   updateMaterialLabelColor(form.elements.labelKeywords);
   updateFinishedStockOrderSummary(form);
   const rejectedField = draft?.rejectedField;
-  openDialog(qs("#order-dialog"), form._unresolvedRecovery?.size ? "[data-recovery-field]" : `[name='${rejectedField || "customer"}']`);
+  const initialFocus = form._orderDuplicate ? "[data-action='confirm-separate-order']"
+    : form._unresolvedRecovery?.size ? "[data-recovery-field]" : `[name='${rejectedField || "customer"}']`;
+  openDialog(qs("#order-dialog"), initialFocus);
   if (rejectedField) showFieldError(form.elements[rejectedField]);
   resizeOrderNote(form);
   if (draft?.failureKind === "conflict") qs("[data-edit-recovery]", form)?.scrollIntoView({ block: "start" });
@@ -5796,6 +5844,24 @@ function orderFromForm(form) {
   };
 }
 
+function orderDuplicateMarkup(duplicate) {
+  if (!duplicate) return "";
+  return `<section class="intake-duplicate-warning" aria-label="重複候補の確認">
+    <strong>同じ注文の可能性があります。既存案件を確認してください。</strong>
+    <ul>${duplicate.matches.map((match) => `<li><strong>${match.status === "archived" ? "削除済み案件" : match.status === "completed" ? "終了案件" : "既存案件"} · ${escapeHtml(match.id)}</strong>
+      <p>${escapeHtml([match.customer, match.serialNo, match.product, match.productCode, match.quantity === "" ? "" : `${match.quantity}丁`, match.dueDate].filter(Boolean).join(" / "))}</p>
+      <p>${escapeHtml(match.reasons.join(" / "))}</p></li>`).join("")}</ul>
+    <button class="button button-secondary" type="button" data-action="confirm-separate-order">確認の上で別注文として登録</button>
+  </section>`;
+}
+
+function confirmSeparateOrder(button) {
+  const form = button.closest("form");
+  if (!canEdit() || !form._orderDuplicate) return;
+  form._duplicateDecision = { action: "add_separate", signature: form._orderDuplicate.duplicateSignature };
+  form.requestSubmit();
+}
+
 async function saveOrder(event) {
   event.preventDefault();
   if (!canEdit()) return;
@@ -5808,6 +5874,7 @@ async function saveOrder(event) {
     return;
   }
   const order = orderFromForm(form);
+  if (!order.version && form._duplicateDecision) order.duplicateDecision = form._duplicateDecision;
   try { order.stockPlannedQuantity = validateFinishedStockPlan(order, state.jobs.find((job) => job.id === order.id)); }
   catch (error) {
     showFieldError(form.elements.stockPlannedQuantity);
@@ -5849,6 +5916,11 @@ async function saveOrder(event) {
   try {
     const result = await api.saveJob(order);
     if (state.accessRevoked) return;
+    if (result?.code === "JOB_DUPLICATE") {
+      draft.duplicate = result;
+      delete draft.order.duplicateDecision;
+      throw new Error(result.message);
+    }
     const {productLabelRules, relatedLabelJobs, ...saved} = result;
     if (productLabelRules !== undefined) state.settings.productLabelRules = productLabelRules;
     const index = state.jobs.findIndex((job) => job.id === saved.id);
@@ -5874,8 +5946,8 @@ async function saveOrder(event) {
     draft.rejectedField = orderValidationField(error);
     if (canEdit()) failedOrderDrafts.set(order.id, draft);
     renderAll();
-    showToast(`案件を保存できませんでした。入力内容は残しています。${error.message}`, {
-      tone: "error", sticky: true, action: { label: "入力内容を開く", run: () => {
+    showToast(draft.duplicate ? error.message : `案件を保存できませんでした。入力内容は残しています。${error.message}`, {
+      tone: "error", sticky: true, action: { label: draft.duplicate ? "重複内容を確認" : "入力内容を開く", run: () => {
         if (qs("dialog[open]")) { showToast("編集中の画面を閉じてから入力内容を開いてください。"); return false; }
         if (failedOrderDrafts.has(order.id)) openOrderDialog(state.jobs.find((job) => job.id === order.id) || previous || order);
       } },
@@ -5986,31 +6058,10 @@ async function saveProcess(event) {
 }
 
 async function restoreDeletedOrder(job) {
-  if (!canEdit() || jobMutationPending(job.id)) return;
-  const previous = state.jobs.find((entry) => entry.id === job.id);
-  if (!previous) return;
-  const optimistic = { ...previous, archived: false };
-  pendingJobMutations.set(job.id, "復元を反映中…");
-  state.jobs = state.jobs.map((entry) => entry === previous ? optimistic : entry);
-  renderAll();
-  try {
-    const restored = await api.setJobArchived({ id: job.id, version: job.version, archived: false });
-    if (state.accessRevoked) return;
-    state.jobs = state.jobs.map((entry) => entry.id === restored.id ? restored : entry);
-    renderAll();
-    announce("削除した案件を元に戻しました");
-  } catch (error) {
-    if (state.accessRevoked) return;
-    state.jobs = state.jobs.map((entry) => entry === optimistic ? previous : entry);
-    showToast(`案件を元に戻せませんでした。${error.message}`, { tone: "error", sticky: true,
-      action: { label: "再試行", run: () => restoreDeletedOrder(job) } });
-  } finally {
-    pendingJobMutations.delete(job.id);
-    if (!state.accessRevoked) renderAll();
-  }
+  return changeOrderArchive({ id: job.id, version: job.version, archived: false, requestId: window.crypto.randomUUID() });
 }
 
-async function deleteOrder(button) {
+async function deleteOrder() {
   if (!canEdit()) return;
   const form = qs("#order-form");
   const id = form.elements.id.value;
@@ -6018,28 +6069,61 @@ async function deleteOrder(button) {
   const previous = state.jobs.find((job) => job.id === id);
   if (!previous || jobMutationPending(id)) return;
   if (polishingCounts(previous).outstanding > 0) { showToast("研磨屋にある製品は削除できません。", { tone: "error" }); return; }
-  const optimistic = { ...previous, archived: true };
-  pendingJobMutations.set(id, "削除を反映中…");
-  state.jobs = state.jobs.map((job) => job.id === id ? optimistic : job);
-  renderAll();
   closeDialog(qs("#order-dialog"), { force: true });
+  return changeOrderArchive({ id, version, archived: true, requestId: window.crypto.randomUUID() });
+}
+
+async function changeOrderArchive(request) {
+  const { id, archived } = request;
+  if (!canEdit() || jobMutationPending(id)) return;
+  const previous = state.jobs.find((job) => job.id === id);
+  if (!previous) return;
+  const optimistic = { ...previous, archived };
+  const action = archived ? "削除" : "復元";
+  pendingJobMutations.set(id, `${action}を反映中…`);
+  state.jobs = state.jobs.map((job) => job === previous ? optimistic : job);
+  renderAll();
+  let checked = false;
+  let conflict = false;
   try {
-    const archived = await api.setJobArchived({ id, version, archived: true });
+    let saved;
+    try {
+      saved = await api.setJobArchived(request);
+    } catch (error) {
+      if (!canEdit() || state.accessRevoked) return;
+      conflict = saveFailureKind(error) === "conflict";
+      if (!conflict) {
+        try {
+          saved = await api.setJobArchived({ ...request, reconcileOnly: true });
+          checked = true;
+        } catch {
+          // A retry uses the original ID when neither request outcome is known.
+        }
+      }
+      if (!saved) throw error;
+    }
     if (state.accessRevoked) return;
-    state.jobs = state.jobs.map((job) => job.id === archived.id ? archived : job);
-    renderAll();
-    announce("案件を削除しました");
-    showToast("案件を一覧から削除しました。", {
-      action: { label: "元に戻す", run: () => restoreDeletedOrder(archived) },
-    });
+    state.jobs = state.jobs.map((job) => job.id === id && Number(job.version) <= Number(saved.version) ? saved : job);
+    if (archived) {
+      announce("案件を削除しました");
+      showToast("案件を一覧から削除しました。", { action: { label: "元に戻す", run: () => restoreDeletedOrder(saved) } });
+    } else {
+      showToast("削除した案件を元に戻しました。", { tone: "success" });
+    }
   } catch (error) {
     if (state.accessRevoked) return;
     state.jobs = state.jobs.map((job) => job === optimistic ? previous : job);
-    renderAll();
-    showToast(`案件を削除できなかったため、一覧に戻しました。${error.message}`, { tone: "error", sticky: true });
+    const message = conflict ? error.message : checked ? `案件の${action}は反映されていません。${error.message}`
+      : `案件の${action}結果を確認できません。再試行して結果を確認してください。`;
+    showToast(message, { tone: "error", sticky: true,
+      ...(conflict ? {} : { action: { label: "再試行", run: () => changeOrderArchive(request) } }) });
   } finally {
     pendingJobMutations.delete(id);
     if (!state.accessRevoked) renderAll();
+  }
+  if (conflict && !state.accessRevoked) {
+    await snapshotPromise;
+    await refreshData({ quiet: true });
   }
 }
 
@@ -6614,6 +6698,7 @@ function bulkOrderError(order) {
 }
 
 function createIntakeDraft(item, selected, revision = IntakeDuplicates.reviewRevision(item)) {
+  if (item.approvalRecovery) return { item, revision, order: { ...item.approvalRecovery.order }, autoFields: new Set(), selected, error: "" };
   const parsed = item.parsed || {};
   const inferred = inferOrderMetadata(parsed.product);
   const autoFields = Object.keys(inferred).filter((key) =>
@@ -6625,7 +6710,7 @@ function createIntakeDraft(item, selected, revision = IntakeDuplicates.reviewRev
 function intakeDraftFor(item) {
   const previous = intakeDrafts.get(item.id);
   const revision = IntakeDuplicates.reviewRevision(item);
-  if (previous?.revision === revision) return previous;
+  if (previous?.revision === revision && Boolean(previous.item.approvalRecovery) === Boolean(item.approvalRecovery)) return previous;
   const draft = createIntakeDraft(item, previous?.selected, revision);
   intakeDrafts.set(item.id, draft);
   return draft;
@@ -6654,6 +6739,7 @@ function intakeEditedLearningFields(draft, order) {
 
 function intakeApprovalRequest(draft, payload) {
   if (!draft) return payload;
+  if (draft.item?.approvalRecovery) return { intakeId: payload.intakeId, resumeApproval: true };
   draft.retain = true;
   const previous = draft.approvalAttempt;
   const content = (order) => JSON.stringify(IntakeDuplicates.approvalContent(IntakeDuplicates.approvalOrder(order, draft.item?.parsed)));
@@ -6663,6 +6749,10 @@ function intakeApprovalRequest(draft, payload) {
   draft.learnProduct = attempt.learnProduct;
   draft.learnNote = attempt.learnNote;
   return attempt;
+}
+
+function intakeRecoveryMessage(recovery) {
+  return `案件への保存は済んでいます。製品補完${recovery.learnProduct ? "あり" : "なし"}、共通の備考は${recovery.learnNote ? "共有する" : "共有しない"}設定で、残りの処理を再開できます。`;
 }
 
 function openBulkIntake() {
@@ -6679,7 +6769,7 @@ function openBulkIntake() {
     const previous = intakeDrafts.get(item.id);
     const draft = intakeDraftFor(item);
     draft.selected ??= true;
-    if (previous && previous !== draft) draft.notice = "元シートの最新内容を表示しました。内容を確認してください。";
+    if (previous && previous !== draft && !item.approvalRecovery) draft.notice = "元シートの最新内容を表示しました。内容を確認してください。";
     return [item.id, draft];
   });
   orderedDrafts.push(...retainedIntakeDrafts());
@@ -6764,6 +6854,7 @@ async function skipDuplicateIntake(button) {
 
 function renderBulkIntake() {
   qs("#bulk-intake-rows").innerHTML = [...intakeDrafts].map(([id, draft], index) => {
+    const recovery = draft.item.approvalRecovery;
     const fields = BULK_INTAKE_FIELDS.map(([key, label, type = "text", required]) => {
       const value = draft.order[key] ?? "";
       const attrs = `name="${key}" data-bulk-field="${key}" aria-label="品目${index + 1} ${label}" ${required ? "required aria-required='true'" : ""}`;
@@ -6774,7 +6865,8 @@ function renderBulkIntake() {
       return `<label class="field bulk-field-${key}"><span>${label}${required ? " <b>必須</b>" : ""}</span>${control}${key === "product" ? `<span class="bulk-product-preview" data-bulk-product-preview ${value ? "" : "hidden"}>${escapeHtml(value)}</span>` : ""}</label>`;
     }).join("");
     return `<section class="bulk-intake-row" data-bulk-id="${escapeHtml(id)}" aria-label="品目${index + 1}">
-      <div class="bulk-row-heading"><label class="bulk-check"><input type="checkbox" data-bulk-select ${draft.selected ? "checked" : ""}><strong>品目${index + 1}</strong></label><span>${escapeHtml(draft.item.subject || draft.item.sourceRef || "注文情報")}</span><button class="button button-danger" type="button" data-action="delete-intake-row" aria-label="品目${index + 1}を削除">削除</button></div>
+      <div class="bulk-row-heading"><label class="bulk-check"><input type="checkbox" data-bulk-select ${draft.selected ? "checked" : ""}><strong>品目${index + 1}</strong></label><span>${escapeHtml(draft.item.subject || draft.item.sourceRef || "注文情報")}</span>${recovery ? "" : `<button class="button button-danger" type="button" data-action="delete-intake-row" aria-label="品目${index + 1}を削除">削除</button>`}</div>
+      ${recovery ? `<p role="status">${escapeHtml(intakeRecoveryMessage(recovery))}</p>` : ""}
       ${draft.stale ? `<div class="bulk-row-bottom"><p class="bulk-row-error" id="bulk-error-${index}" role="status">${escapeHtml(draft.error)}</p><div><button class="button button-secondary" type="button" data-action="review-latest-intake" aria-label="品目${index + 1}の最新の内容を確認" aria-describedby="bulk-error-${index}">最新の内容を確認</button></div></div>` : ""}
       ${draft.notice ? `<p role="status">${escapeHtml(draft.notice)}</p>` : ""}
       ${draft.approvalAttempt ? `<p role="status">再試行では前回の設定を使います。製品補完 ${draft.learnProduct ? "あり" : "なし"}・共通の備考 ${draft.learnNote ? "共有する" : "共有しない"}</p>` : ""}
@@ -6802,13 +6894,14 @@ function updateBulkIntakeSelection() {
   submit.textContent = bulkIntakeBusy && !intakeDeleteBusy && !pendingCustomerCorrection ? "反映中…" : `${selected}件を案件へ反映`;
   submit.disabled = locked || selected === 0 || selected > 100 || selectedDrafts.some((draft) => draft.stale);
   const deleteButton = qs("#bulk-intake-delete");
-  deleteButton.textContent = intakeDeleteBusy ? "削除中…" : `選択した${selected}件を削除`;
-  deleteButton.disabled = locked || selected === 0;
+  const deletable = selectedDrafts.filter((draft) => !draft.item.approvalRecovery).length;
+  deleteButton.textContent = intakeDeleteBusy ? "削除中…" : `選択した${deletable}件を削除`;
+  deleteButton.disabled = locked || deletable === 0;
   qs("#bulk-intake-count").dataset.tone = selected > 100 ? "error" : "";
   qsa("[data-bulk-id]").forEach((row) => {
     const draft = intakeDrafts.get(row.dataset.bulkId);
     row.dataset.selected = String(draft.selected);
-    qsa("[data-bulk-field]", row).forEach((input) => { input.disabled = locked || !draft.selected || Boolean(draft.stale); });
+    qsa("[data-bulk-field]", row).forEach((input) => { input.disabled = locked || !draft.selected || Boolean(draft.stale || draft.item.approvalRecovery); });
     qsa("button, [data-bulk-select]", row).forEach((input) => { input.disabled = locked || input.dataset.state === "loading" || Boolean(draft.approvalConflict); });
   });
   qs("#bulk-intake-learn-product").disabled = locked;
@@ -6825,7 +6918,7 @@ async function approveBulkIntake(event) {
   let firstInvalid = null;
   qsa("[data-bulk-id]").forEach((row) => {
     const draft = intakeDrafts.get(row.dataset.bulkId);
-    if (draft.stale || draft.approvalConflict) return;
+    if (draft.stale || draft.approvalConflict || draft.item.approvalRecovery) return;
     draft.error = draft.selected ? bulkOrderError(draft.order) : "";
     const error = qs(".bulk-row-error", row);
     error.textContent = draft.error;
@@ -6966,7 +7059,7 @@ function rememberSingleIntakeDraft(form) {
   const revision = form.dataset.intakeRevision;
   const draft = intakeDrafts.get(id);
   const candidate = state.intake.find((item) => item.id === id) || draft?.item;
-  if (!candidate || !draft || draft.stale || form.dataset.intakeStale ||
+  if (!candidate || !draft || draft.item.approvalRecovery || draft.stale || form.dataset.intakeStale ||
       revision !== draft.revision || revision !== IntakeDuplicates.reviewRevision(candidate)) return;
   if (document.activeElement === form.elements.product) applyProductInference(form);
   const controls = qsa("#intake-fields [name]", form);
@@ -7006,10 +7099,11 @@ function openIntakeDialog(item) {
     ? feedback.replace('<div class="intake-learning-feedback"', '<div id="intake-learning-feedback" class="intake-learning-feedback" role="status"')
     : '<div class="intake-learning-feedback" id="intake-learning-feedback" role="status" hidden></div>';
   const form = qs("#intake-form");
+  const recovery = draft.item.approvalRecovery;
   form.dataset.intakeRevision = draft.revision;
   delete form.dataset.intakeStale;
-  form.elements.learnProduct.checked = draft.learnProduct ?? true;
-  form.elements.learnNote.checked = draft.learnNote ?? false;
+  form.elements.learnProduct.checked = recovery ? recovery.learnProduct : draft.learnProduct ?? true;
+  form.elements.learnNote.checked = recovery ? recovery.learnNote : draft.learnNote ?? false;
   updateIntakeLearningOptions(true);
   form.elements.intakeId.value = item.id;
   qs("#intake-source-preview").textContent = item.originalText || "読取テキストはありません。";
@@ -7037,9 +7131,20 @@ function openIntakeDialog(item) {
     if (name === "stockPlannedQuantity") hint = '<span data-stock-summary></span>';
     return `<label class="field"><span>${label}${required ? " <b>必須</b>" : ""}</span>${control}<small>${hint}</small></label>`;
   }).join("");
+  setSingleIntakeRecovery(form, recovery);
   updateFinishedStockOrderSummary(form);
-  openDialog(qs("#intake-dialog"));
+  openDialog(qs("#intake-dialog"), recovery ? "button[type='submit']" : "");
   qs(".dialog-body", qs("#intake-dialog")).scrollTop = 0;
+}
+
+function setSingleIntakeRecovery(form, recovery) {
+  const message = qs("#intake-approval-recovery", form);
+  message.hidden = !recovery;
+  message.textContent = recovery ? intakeRecoveryMessage(recovery) : "";
+  qs(".intake-learning-options", form).disabled = Boolean(recovery);
+  qs("[data-action='reject-intake']", form).hidden = Boolean(recovery);
+  qsa("#intake-fields [name]", form).forEach((field) => { field.disabled = Boolean(recovery); });
+  setButtonState(qs("button[type='submit']", form), null, recovery ? "反映を再開" : "確認して案件へ反映");
 }
 
 async function approveIntake(event) {
@@ -7054,6 +7159,7 @@ async function approveIntake(event) {
   const learnNote = learnProduct && form.elements.learnNote.checked;
   const intakeId = values.intakeId;
   const draft = intakeDrafts.get(intakeId);
+  const recovery = draft?.item.approvalRecovery;
   const candidate = state.intake.find((item) => item.id === intakeId) || draft?.item;
   const candidateRevision = form.dataset.intakeRevision;
   if (!candidate) {
@@ -7069,7 +7175,7 @@ async function approveIntake(event) {
   delete values.learnNote;
   Object.assign(values, inferOrderMetadata(values.product, values));
   values.quantity = values.quantity ? Number(values.quantity) : "";
-  try { values.stockPlannedQuantity = validateFinishedStockPlan(values); }
+  try { if (!recovery) values.stockPlannedQuantity = validateFinishedStockPlan(values); }
   catch (error) {
     showFieldError(form.elements.stockPlannedQuantity);
     showToast(error.message, { tone: "error" });
@@ -7139,18 +7245,19 @@ async function approveIntake(event) {
   } finally {
     intakeApproveBusy = false;
     qsa("input, select, textarea, button[type='button']", form).forEach((control) => { control.disabled = false; });
-    setButtonState(button, null, "確認して案件へ反映");
-    if (form.dataset.intakeStale) void refreshIntakeAfterImport();
+    setSingleIntakeRecovery(form, recovery);
+    if (form.dataset.intakeStale || form.closest("dialog")?.open) void refreshIntakeAfterImport();
   }
 }
 
 function requestIntakeDeletion(ids, bulk, trigger) {
   if (!canEdit()) return;
+  ids = ids.filter((id) => !intakeDrafts.get(id)?.item.approvalRecovery);
   if (intakeDeleteBusy || bulkIntakeBusy || pendingIntakeDeletion || pendingCustomerCorrection || !ids.length) return;
   const dialog = qs(bulk ? "#bulk-intake-dialog" : "#intake-dialog");
   const panel = qs("[data-intake-delete-confirm]", dialog);
   const product = bulk ? intakeDrafts.get(ids[0])?.order.product : qs("#intake-form").elements.product.value;
-  pendingIntakeDeletion = { ids, bulk, dialog, trigger };
+  pendingIntakeDeletion = { ids, bulk, dialog, trigger, requestId: window.crypto.randomUUID() };
   if (bulk) qs("#bulk-intake-result").textContent = "";
   qs("p", panel).textContent = ids.length === 1
     ? `「${product || "品名未入力"}」を取込候補から削除しますか？削除した品目は確認待ちに戻せません。`
@@ -7195,7 +7302,7 @@ async function confirmIntakeDeletion() {
     // 全選択が100件を超える場合も、APIの上限に合わせて順に処理する。
     for (let offset = 0; offset < ids.length; offset += 100) {
       const batch = ids.slice(offset, offset + 100);
-      const response = await api.rejectIntakes({ intakeIds: batch });
+      const response = await api.rejectIntakes({ intakeIds: batch, requestId: pending.requestId });
       if (state.accessRevoked) return;
       if (!Array.isArray(response?.items) || !Array.isArray(response?.errors)) throw new Error("削除結果を確認できません。再試行してください。");
       for (const { intakeId } of response.items) {
@@ -7469,6 +7576,7 @@ function bindEvents() {
         qs("#access-settings-status").textContent = "未保存の変更があります。";
       },
       "close-order-dialog": () => closeDialog(qs("#order-dialog")),
+      "confirm-separate-order": () => confirmSeparateOrder(button),
       "continue-editing": () => closeDialog(qs("#discard-dialog"), { force: true }),
       "save-close-edits": savePendingDialogEdits,
       "discard-edits": confirmDiscardEdits,

@@ -116,7 +116,9 @@ test("worker process retry after a committed write loses no input and changes ne
   const committed = c.readJobs_()[0], writes = h.state.writes;
   assert.equal(committed.stages.welding.status, "working");
   assert.equal(c.saveJobProcess(request).version, committed.version);
-  assert.equal(h.state.writes, writes);
+  assert.equal(h.state.writes, writes + 1);
+  assert.equal(c.saveJobProcess(request).version, committed.version);
+  assert.equal(h.state.writes, writes + 1);
   assert.equal(c.readJobs_()[0].note, "注文を保持");
   assert.equal(c.readJobs_()[0].labelPrintStatus, "printed");
   assert.throws(() => c.saveJobProcess({ ...request, stages: { welding: { status: "hold", assignee: "豊" } } }), /同じリクエストID/);
