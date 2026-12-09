@@ -134,7 +134,9 @@ function decorateProductJobs_(jobs, settings) {
     var productKeywords = extractProductLabelKeywords_(cleanProduct);
     var automaticKeywords = productKeywords.length ? productKeywords : match.labelKeywords;
     if (automaticKeywords.indexOf("ズレピン") < 0 && hasZurepinLabelDefault_(identityJob, match, key)) automaticKeywords = automaticKeywords.concat("ズレピン");
-    var labelOverride = key && labelRules[key];
+    var labelKey = productLabelRuleKey_(identityJob, match, key);
+    var labelOverride = effectiveProductLabelRule_(labelRules, labelKey, key);
+    productMaster.labelKey = labelKey;
     productMaster.displayProduct = String(cleanProduct || "");
     productMaster.automaticLabelKeywords = automaticKeywords;
     productMaster.labelKeywordAutoSource = productKeywords.length ? "product" : "master";
@@ -205,7 +207,8 @@ function productMasterMatched_(rows, code) {
   rows.forEach(function(row) { var material = String(row.material || "").trim(); if (material) materials[material] = true; });
   var materialList = Object.keys(materials), classResult = classifyProduct_(first.product, materialList);
   var keywords = extractProductLabelKeywords_(first.product);
-  return { status: "matched", productCode: String(code || first.productCode || ""), product: first.product || "", material: materialList.join(" / "), labelKeywords: keywords, classCode: classResult.classCode, key: "", source: classResult.source, message: classResult.message };
+  return { status: "matched", productCode: String(code || first.productCode || ""), product: first.product || "", material: materialList.join(" / "), labelKeywords: keywords, classCode: classResult.classCode, key: "", source: classResult.source, message: classResult.message,
+    specShape: first.shape || "", specLength: first.specLength || "", bladeWidth: first.bladeWidth || "" };
 }
 
 function productMasterUnresolved_(status, message, product) {
@@ -327,6 +330,43 @@ function parseProductLabelRules_(value) {
   return rules;
 }
 
+function productLabelRuleKey_(job, match, key) {
+  if (!key || key.indexOf("code:") !== 0) return key;
+  return key + "|label-spec:" + masterSpecKey_({ shape: job.specShape || match.specShape,
+    specLength: job.specLength || match.specLength, bladeWidth: job.bladeWidth || match.bladeWidth });
+}
+
+function effectiveProductLabelRule_(rules, labelKey, legacyKey) {
+  var rule = labelKey && (rules[labelKey] || rules[legacyKey]);
+  return rule && !rule.automatic ? rule : null;
+}
+
+function productLabelSignature_(job) {
+  var master = job.productMaster || {};
+  var text = function(value) { return String(value || "").normalize("NFKC").replace(/\s+/g, " ").trim(); };
+  var product = text(master.displayProduct == null ? job.product : master.displayProduct) || "品名未設定";
+  if (master.labelKeywordSource === "manual") {
+    var pattern = new RegExp(PRODUCT_LABEL_KEYWORDS_.join("|").normalize("NFKC"), "g");
+    product = product.replace(pattern, "").replace(/\s*[・/]\s*$/g, "").replace(/\s+/g, " ").trim() || "品名未設定";
+  }
+  var keywords = (master.labelKeywords || []).filter(function(keyword) {
+    return product.toLowerCase().indexOf(String(keyword).normalize("NFKC").toLowerCase()) < 0;
+  });
+  if (keywords.length) product += " " + keywords.join("・");
+  var shape = text(job.specShape);
+  var title = shape && text(product).indexOf(shape) < 0 ? product + " " + shape : product;
+  return JSON.stringify([title, text(job.customer), text(job.specLength), shape, text(job.bladeWidth),
+    text(job.serialNo), job.quantity === "" || job.quantity == null ? null : Number(job.quantity), text(job.dueDate)]);
+}
+
+function jobsNeedingLabelReprints_(jobs, beforeSettings, afterSettings) {
+  var printed = jobs.filter(function(job) { return !job.archived && job.shippingStatus !== "shipped" && job.labelPrintStatus === "printed"; });
+  if (!printed.length) return [];
+  var before = decorateProductJobs_(printed.map(function(job) { return Object.assign({}, job); }), beforeSettings);
+  var after = decorateProductJobs_(printed.map(function(job) { return Object.assign({}, job); }), afterSettings);
+  return after.filter(function(job, index) { return productLabelSignature_(job) !== productLabelSignature_(before[index]); });
+}
+
 /** Validate the shared product correction before either the order or setting is written. */
 function prepareProductLabelRule_(input, job, existing) {
   var requested = input.productLabelRule;
@@ -344,28 +384,48 @@ function prepareProductLabelRule_(input, job, existing) {
   }
   var cleanProduct = typeof cleanTanakaImportedProductName_ === "function" ? cleanTanakaImportedProductName_(job.product, job.customer) : job.product;
   var identityJob = Object.assign({}, job, { product: cleanProduct });
-  var master = loadProductMaster_(false), match = matchProductMaster_(identityJob, master), key = productMasterKey_(identityJob, match, master);
+  var master = loadProductMaster_(false), match = matchProductMaster_(identityJob, master), legacyKey = productMasterKey_(identityJob, match, master);
+  var key = productLabelRuleKey_(identityJob, match, legacyKey);
   if (!key) throw new Error("材料表示を保存する製品情報がありません。");
-  var current = rules[key] ? normalizeProductLabelKeywords_(rules[key].keywords) : null;
+  var currentRule = effectiveProductLabelRule_(rules, key, legacyKey);
+  var current = currentRule ? normalizeProductLabelKeywords_(currentRule.keywords) : null;
   if (requested === undefined) {
     // Imported names can teach a missing rule, but cannot replace an editor's correction.
     if (current !== null) return null;
   } else {
     var expected = parseProductLabelRules_(requested.expectedRules);
-    var expectedKeywords = expected[key] ? normalizeProductLabelKeywords_(expected[key].keywords) : null;
+    var expectedRule = effectiveProductLabelRule_(expected, key, legacyKey);
+    var expectedKeywords = expectedRule ? normalizeProductLabelKeywords_(expectedRule.keywords) : null;
     if (JSON.stringify(current) !== JSON.stringify(expectedKeywords)) throw new Error("同じ製品の材料表示が別の端末で更新されています。画面を更新して確認してください。");
   }
   var next = requested && requested.mode === "auto" ? null : keywords;
   if (JSON.stringify(current) === JSON.stringify(next)) return { changed: false, value: JSON.stringify(rules), key: key };
-  if (next === null) delete rules[key];
+  if (next === null && key !== legacyKey && rules[legacyKey]) rules[key] = { automatic: true };
+  else if (next === null) delete rules[key];
   else rules[key] = { keywords: next, updatedAt: new Date().toISOString(), productCode: match.productCode || job.productCode || "", product: cleanProduct || "", customer: job.customer || "" };
-  return { changed: true, value: JSON.stringify(rules), key: key };
+  return { changed: true, value: JSON.stringify(rules), key: key, beforeSettings: settings };
 }
 
-function commitProductLabelRule_(prepared, job) {
-  if (!prepared || !prepared.changed) return;
+function commitProductLabelRule_(prepared, job, rows) {
+  if (!prepared || !prepared.changed) return [];
+  var candidates = rows.filter(function(row) { return String(row.id) !== job.id && row.labelPrintStatus === "printed"; });
+  var changed = jobsNeedingLabelReprints_(candidates.map(jobFromRow_), prepared.beforeSettings,
+    Object.assign({}, prepared.beforeSettings, { productLabelRules: prepared.value }));
+  var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS);
+  var now = new Date().toISOString();
+  var updates = changed.map(function(affected) {
+    var row = candidates.find(function(record) { return String(record.id) === affected.id; });
+    var raw = row._rawValues;
+    var fields = { labelPrintStatus: "reprint", labelPrintedAt: "", updatedAt: now, version: affected.version + 1 };
+    var values = APP.JOB_HEADERS.map(function(header, index) {
+      return Object.prototype.hasOwnProperty.call(fields, header) ? fields[header] : raw[index];
+    });
+    sheet.getRange(row._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([values]));
+    return Object.assign({ id: affected.id }, fields);
+  });
   writeProductSetting_("productLabelRules", prepared.value, "一覧・ラベルの材料表示");
   appendLog_("settings.product-label-rule.update", "job", job.id, { key: prepared.key });
+  return updates;
 }
 
 var EBE_POLISHING_CLASSES_ = Object.freeze(["江部電解", "江部磨きのみ", "江部磨き＋電解"]);

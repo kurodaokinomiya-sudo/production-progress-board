@@ -32,8 +32,9 @@ function harness(document = { querySelector() { return null; }, querySelectorAll
     }) }),
   });
   vm.runInContext(`${learningSource}\n${duplicateSource}\n${appSource.slice(0, appSource.indexOf("async function init()"))}
-    globalThis.ui = { state, api, MockApi, intakeLearningFeedback, intakeDrafts, openBulkIntake, editBulkIntakeField, approveBulkIntake, updateIntakeLearningOptions, handleSelectedFile, uploadImage };`, context);
+    globalThis.ui = { state, api, MockApi, intakeLearningFeedback, intakeDrafts, openBulkIntake, editBulkIntakeField, intakeApprovalRequest, approveBulkIntake, updateIntakeLearningOptions, handleSelectedFile, uploadImage };`, context);
   context.delay = async () => {};
+  context.ui.state.access = { role: "editor", canEdit: true };
   return { api: context.ui.api, ui: context.ui, context };
 }
 
@@ -85,6 +86,22 @@ test("unchecked product learning creates no rule even if note learning is reques
   api.write(data);
   await api.approveIntake({ intakeId: item.id, order: parsed({ product: "固有製品 99", category: "鋭匙鉗子", note: "共有メモ" }), learnProduct: false, learnNote: true });
   assert.deepEqual(JSON.parse(JSON.stringify((await api.getIntakeLearningRules()).rules)), []);
+});
+
+test("a retry from another intake screen keeps the original choices until the stored order is edited", () => {
+  const { ui } = harness();
+  const draft = { order: { quantity: 2 }, autoFields: new Set() };
+  const single = { intakeId: "I-1", order: { quantity: 2 }, learnProduct: false, learnNote: false };
+  const bulk = { ...single, learnProduct: true, learnNote: true };
+  assert.equal(ui.intakeApprovalRequest(draft, single), single);
+  assert.equal(ui.intakeApprovalRequest(draft, bulk), single);
+  assert.equal(draft.learnNote, false);
+  assert.equal(draft.retain, true);
+  const correctedCustomer = { ...bulk, order: { quantity: 2, customer: "変更後" } };
+  assert.equal(ui.intakeApprovalRequest(draft, correctedCustomer), correctedCustomer);
+  ui.editBulkIntakeField(draft, "quantity", 9);
+  const edited = { ...correctedCustomer, order: { ...correctedCustomer.order, quantity: 9 } };
+  assert.equal(ui.intakeApprovalRequest(draft, edited), edited);
 });
 
 test("intake screens expose default opt-in, explicit note opt-in, provenance, and rule management", () => {

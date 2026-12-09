@@ -376,6 +376,40 @@ test("応答不明後の再試行は同じ要求IDで再送しMockApi側も二�
   assert.equal(saved.polishing.history.filter((entry) => entry.requestId === requestId).length, 1);
 });
 
+test("同期で案件履歴が読めても同じ要求で欠けた操作ログを回復してから確認済みにする", async () => {
+  const { ui, context } = harness();
+  context.delay = async () => {};
+  const api = ui.api;
+  const seed = job("retry-audit");
+  api.write({ jobs: [seed], intake: [], settings: {} });
+  ui.state.jobs = [seed];
+  const requests = [];
+  const save = api.savePolishingMovement.bind(api);
+  api.savePolishingMovement = async (payload) => {
+    requests.push(payload.requestId);
+    if (requests.length === 2) assert.equal(ui.state.jobs[0].polishing.returnedQuantity, 3);
+    const result = await save(payload);
+    if (requests.length === 1) {
+      const data = api.read();
+      data.logs = [];
+      api.write(data);
+      throw new Error("audit write interrupted");
+    }
+    return result;
+  };
+  context.refreshData = async () => {
+    ui.state.jobs = api.read().jobs;
+    await ui.reconcilePolishingRetry();
+  };
+  const items = [{ id: seed.id, version: seed.version, quantity: 2 }];
+  assert.equal(await ui.commitPolishingMovement("return", items), true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+  assert.equal(api.read().logs.filter((entry) => entry.action === "job.polishing.return" && entry.detail.requestId === requests[0]).length, 1);
+  assert.equal(api.read().jobs[0].polishing.returnedQuantity, 3);
+  assert.equal(ui.state.polishingRetry, null);
+});
+
 test("研ボタンは直ちに反映中を表示し別案件へ続けられ、同じ案件は二重送信しない", async () => {
   const { ui } = harness();
   const clean = id => job(id, { polishing: { sentQuantity: 0, returnedQuantity: 0, history: [] } });
@@ -450,15 +484,22 @@ function returnedFixture(id = "undo") {
 }
 
 test("履歴の戻り取消は編集者だけに表示し、作業員・閲覧者・出荷済み・戻りなしでは表示しない", () => {
-  const {ui} = harness();
+  const {ui, context} = harness();
   const tracked = returnedFixture();
+  assert.match(context.polishingHistoryButton(tracked, true), /data-action="open-polishing-history"[^>]*>修正<\/button>/);
+  assert.doesNotMatch(ui.polishingHistoryMarkup(tracked), /<details|<summary/);
+  assert.match(ui.polishingHistoryMarkup(tracked), /発送日を訂正/);
+  assert.match(ui.polishingHistoryMarkup(tracked), /戻り日を訂正/);
   assert.match(ui.polishingHistoryMarkup(tracked), /data-action="undo-polishing-return"/);
   assert.match(ui.polishingHistoryMarkup(tracked), />研磨状態に戻す<\/button>/);
   assert.match(ui.polishingHistoryMarkup(tracked), /直前の戻り3丁/);
   assert.match(ui.polishingHistoryMarkup(tracked, true), /data-action="undo-polishing-return"[^>]* disabled/);
   ui.state.access = {role:"worker"};
+  assert.equal(context.polishingHistoryButton(tracked, true), "");
   assert.doesNotMatch(ui.polishingHistoryMarkup(tracked), /data-action="undo-polishing-return"/);
   ui.state.access = {role:"viewer"};
+  assert.match(context.polishingHistoryButton(tracked, true), />履歴<\/button>/);
+  assert.doesNotMatch(ui.polishingHistoryMarkup(tracked), /data-action="edit-polishing-date"/);
   assert.doesNotMatch(ui.polishingHistoryMarkup(tracked), /data-action="undo-polishing-return"/);
   ui.state.access = {role:"editor",canEdit:true};
   assert.doesNotMatch(ui.polishingHistoryMarkup({...tracked,shippingStatus:"shipped"}), /data-action="undo-polishing-return"/);
@@ -466,12 +507,18 @@ test("履歴の戻り取消は編集者だけに表示し、作業員・閲覧�
 });
 
 test("直前の戻りを取り消し、前の戻りと発送日は保って工程一覧の研磨中・保存結果に反映する", async () => {
-  const {ui,storage} = harness();
+  const h = harness();
+  const {ui, context, elements, storage} = h;
+  cancellationForm(h);
   const tracked = returnedFixture();
   storage.set("production-board-demo-v2", JSON.stringify({jobs:[tracked],intake:[],settings:{}}));
   ui.state.jobs = [tracked];
   const sentDate = ui.polishingSentDateMarkup(tracked);
-  assert.equal(await ui.undoPolishingReturn(tracked.id), true);
+  assert.equal(await ui.undoPolishingReturn(tracked.id, "r1"), false);
+  assert.equal(ui.api.read().jobs[0].version, tracked.version);
+  assert.match(context.lastToast.message, /直前の戻りが更新/);
+  assert.match(elements.get("#polishing-history-body").innerHTML, /data-action="undo-polishing-return"[^>]* data-event-request-id="r2"/);
+  assert.equal(await ui.undoPolishingReturn(tracked.id, "r2"), true);
   const saved = ui.state.jobs[0];
   assert.equal(saved.polishing.sentQuantity, 5);
   assert.equal(saved.polishing.returnedQuantity, 2);
@@ -522,11 +569,12 @@ test("応答不明の戻り取消は同じ要求ID・戻り参照で再試行し
   assert.equal(ui.state.jobs[0].polishing.returnedQuantity,2);
   assert.equal(ui.state.jobs[0].polishing.history.filter(event=>event.requestId===attempt.requestId).length,1);
   ui.state.polishingRetry={...attempt,confirmed:false};
-  ui.reconcilePolishingRetry();
+  await ui.reconcilePolishingRetry();
+  assert.equal(calls,3,"履歴が同期済みでもログを照合するため同じ要求を再送する");
   assert.equal(ui.state.polishingRetry,null);
   const wrong={...attempt,items:[{...attempt.items[0],returnRequestId:"r1"}]};
   ui.state.polishingRetry=wrong;
-  ui.reconcilePolishingRetry();
+  await ui.reconcilePolishingRetry();
   assert.equal(ui.state.polishingRetry,wrong,"異なる戻り参照は処理済みと判定しない");
 });
 

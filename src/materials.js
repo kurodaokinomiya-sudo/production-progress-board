@@ -49,6 +49,15 @@ var MaterialInventory = (function () {
   function checkExpectedRevision(expected, actual, target) {
     if (expected !== undefined && text(expected) !== actual) fail("別の端末で" + target + "が更新されました。画面を更新してからやり直してください。");
   }
+  function checkCancellationOrder(expected, order) {
+    if (!expected || !text(expected.revision)) fail("画面を更新してから、取り消す発注残を確認してください。");
+    var fields = ["revision", "quantity", "receivedQuantity", "remainingQuantity", "canceledQuantity"];
+    if (fields.some(function (name) { return expected[name] !== order[name]; })) {
+      fail("別の端末で発注状況が更新されました。最新の数量は発注" + order.quantity + "、入庫済" + order.receivedQuantity +
+        "、発注残" + order.remainingQuantity + "、取消済" + order.canceledQuantity + "セットです。閉じて最新の発注内容を確認してください。");
+    }
+    if (order.remainingQuantity <= 0) fail("取り消せる発注残がありません。");
+  }
   function shapeParts(value) {
     var valueKey = key(value), curves = [], directions = [];
     if (/弱[弯湾彎曲]|weak/.test(valueKey)) curves.push("weak");
@@ -337,6 +346,8 @@ var MaterialInventory = (function () {
     var requestPayload = { action: action }, names = MUTATION_FIELDS[action];
     if (!Array.isArray(names)) fail("不明な材料操作です。");
     names.forEach(function (name) { requestPayload[name] = input[name] === undefined ? "" : input[name]; });
+    // Older cancellation requests can only be replayed when already recorded.
+    if (action === "cancel" && input.expectedOrder !== undefined) requestPayload.expectedOrder = input.expectedOrder;
     var requestHash = hash(requestPayload), state = replay(options.events || []), prior = state.requests[requestId];
     if (prior) { if (prior.requestHash !== requestHash) fail("同じリクエストIDで異なる内容は保存できません。"); return { event: null, retry: true }; }
     var note = action === "editOrder" ? "" : text(input.note);
@@ -347,9 +358,10 @@ var MaterialInventory = (function () {
     if (action === "receive" || action === "cancel" || action === "editOrder") {
       orderId = text(input.orderId);
       var order = state.orderMap[orderId];
-      if (!order || order.canceledQuantity > 0) fail("対象の発注が見つからないか取り消されています。画面を更新してください。");
+      if (!order) fail("対象の発注が見つかりません。画面を更新してください。");
+      if (action === "cancel") checkCancellationOrder(input.expectedOrder, order);
+      if (order.canceledQuantity > 0) fail("対象の発注は取り消されています。画面を更新してください。");
       materialId = order.materialId;
-      if (action === "cancel" && order.remainingQuantity <= 0) fail("取り消せる発注残がありません。画面を更新してください。");
       if (action === "editOrder") {
         checkExpectedRevision(input.expectedRevision, order.revision, "発注内容");
         expectedDate = expectedOrderDate(input.expectedDate, order.orderDate);

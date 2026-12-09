@@ -428,6 +428,63 @@ test("signed adjustments and outstanding cancellation require a reason, without 
   assert.equal(h.calls.mutations[1].operation, "cancelMaterialOrder");
   assert.equal(h.calls.mutations[1].payload.note, "発注先と取消確認済み");
   assert.equal("quantity" in h.calls.mutations[1].payload, false);
+  assert.equal(h.calls.mutations[1].payload.expectedOrder.remainingQuantity, 7);
+});
+
+test("a material cancel retains the reviewed order and requires opening the updated quantity after a conflict", async () => {
+  const initial = stock(), original = { ...initial.orders[0], revision: "original", quantity: 10, receivedQuantity: 0, remainingQuantity: 10 };
+  const updated = { ...original, revision: "edited", quantity: 30, remainingQuantity: 30 };
+  const latest = { ...initial, orders: [updated] };
+  const h = harness({ ...initial, orders: [original] });
+  const attempts = [];
+  h.api.getMaterialInventory = async () => latest;
+  h.api.cancelMaterialOrder = async payload => {
+    attempts.push(payload);
+    if (attempts.length === 1) throw Error("別の端末で発注状況が更新されました。発注残30セットです。閉じて最新の発注内容を確認してください。");
+    return latest;
+  };
+  await h.click("cancel", { materialOrder: original.id });
+  h.inputs.note.value = "変更前の残数の取消理由";
+  h.ui.setSnapshot(latest);
+  assert.match(h.get("#material-dialog-summary").textContent, /発注残 10 セット/);
+  await h.submit();
+  assert.equal(attempts[0].expectedOrder.revision, "original");
+  assert.equal(attempts[0].expectedOrder.remainingQuantity, 10);
+  assert.match(h.get("#material-form-status").textContent, /発注残30セット/);
+  await h.submit();
+  assert.equal(attempts.length, 1);
+  await h.ui.refresh();
+  await h.click("close");
+  await h.click("cancel", { materialOrder: original.id });
+  assert.match(h.get("#material-dialog-summary").textContent, /発注残 30 セット/);
+  assert.equal(h.inputs.note.value, "変更前の残数の取消理由");
+  await h.submit();
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[1].requestId, attempts[0].requestId);
+  assert.equal(attempts[1].expectedOrder.revision, "edited");
+  assert.equal(attempts[1].expectedOrder.remainingQuantity, 30);
+});
+
+test("an unknown cancellation result can retry the exact reviewed purchase after a snapshot shows it canceled", async () => {
+  const initial = stock(), original = { ...initial.orders[0], revision: "original" };
+  const h = harness({ ...initial, orders: [original] });
+  const latest = { ...initial, orders: [{ ...original, remainingQuantity: 0, canceledQuantity: 7 }] };
+  const attempts = [];
+  h.api.cancelMaterialOrder = async payload => {
+    attempts.push(payload);
+    if (attempts.length === 1) throw new TypeError("Failed to fetch");
+    return latest;
+  };
+  await h.click("cancel", { materialOrder: original.id });
+  h.inputs.note.value = "残数を取り消す";
+  await h.submit();
+  h.ui.setSnapshot(latest);
+  await h.click("close");
+  await h.click("cancel", { materialOrder: original.id });
+  assert.match(h.get("#material-dialog-summary").textContent, /発注残 7 セット/);
+  await h.submit();
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.equal(h.dialog.open, false);
 });
 
 test("unknown network failure retains inputs and request ID for retry even after a refresh confirms receipt", async () => {

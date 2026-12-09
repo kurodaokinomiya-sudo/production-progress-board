@@ -222,7 +222,13 @@ function serviceHarness() {
       if (control.roleOnLock) control.role = control.roleOnLock;
       try { return callback(); } finally { control.locked = false; }
     },
-    SpreadsheetApp: { flush() { assert.equal(control.locked, true); } },
+    SpreadsheetApp: { flush() {
+      assert.equal(control.locked, true);
+      if (control.failFlush) {
+        control.failFlush = false;
+        throw new Error("reply lost after append");
+      }
+    } },
     readCastingInventorySource_() {
       control.sourceReads += 1;
       return { ...source, stock: source.stock.filter((row) => row.variant !== "unclassified"), sourceRevision: control.sourceRevision };
@@ -278,6 +284,29 @@ test("workers can record casting operations, lose access on downgrade, and can s
   assert.equal(grid.length, 3);
   grid[2][1] = "broken";
   assert.throws(() => context.getCastingInventory(), /3行目/);
+});
+
+test("a backdated receipt allocates only to orders that existed on the receipt date", () => {
+  const { context, control, grid } = serviceHarness();
+  context.startCastingInventory({ sourceRevision: source.sourceRevision });
+  const before = operation("order", "ordered-november", { date: "2026-11-20", quantity: 10, expectedOrderRemainder: 0 });
+  const after = operation("order", "ordered-december", { date: "2026-12-01", quantity: 10 });
+  context.saveCastingInventoryChange(before);
+  context.saveCastingInventoryChange(after);
+  const receive = operation("receive", "received-november", { date: "2026-11-24", quantity: 15, expectedOrderRemainder: 10, expectedOrders: [{ id: before.opId, revision: before.opId }] });
+  assert.throws(() => context.saveCastingInventoryChange(receive), /入庫する数量を確認/);
+  control.failFlush = true;
+  assert.throws(() => context.saveCastingInventoryChange({ ...receive, confirmOverReceipt: true }), /reply lost after append/);
+  const rowCount = grid.length;
+  const delivered = context.saveCastingInventoryChange({ ...receive, confirmOverReceipt: true });
+  const receipt = delivered.history.find(entry => entry.id === receive.opId);
+  assert.deepEqual(JSON.parse(JSON.stringify(receipt.orderAllocations)), [{ orderId: before.opId, quantity: 10 }]);
+  assert.equal(receipt.excessQuantity, 5);
+  assert.equal(delivered.orders.find(order => order.id === after.opId).remaining, 10);
+  assert.equal(stockAt(delivered, "raw"), 25);
+  assert.equal(JSON.stringify(context.saveCastingInventoryChange({ ...receive, confirmOverReceipt: true })), JSON.stringify(delivered));
+  assert.equal(grid.length, rowCount);
+  assert.equal(JSON.stringify(context.getCastingInventory()), JSON.stringify(delivered));
 });
 
 test("a worker read enables fixed storage once and combines the original opening amounts", () => {

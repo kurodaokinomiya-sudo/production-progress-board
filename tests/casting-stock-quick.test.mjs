@@ -177,7 +177,7 @@ test("receipts apply to outstanding orders in date and insertion order and rever
   ]);
   assert.deepEqual(split.orders.map(({ id, remaining }) => [id, remaining]), [[later.opId, 10], [tied.opId, 2]]);
   assert.throws(() => ledger.save(request("receive", "too-much-for-link", { orderId: tied.opId, quantity: 3 })), /発注残を超えています/);
-  const extra = request("receive", "extra-receive", { quantity: 20 });
+  const extra = request("receive", "extra-receive", { quantity: 20, confirmOverReceipt: true });
   const delivered = ledger.save(extra);
   assert.equal(stockAt(delivered, "raw"), 65);
   assert.deepEqual(delivered.orders, []);
@@ -226,6 +226,80 @@ test("legacy purchase and linked receipt keep their history and reopen work in r
   assert.equal(stockAt(fixedReceipt, "raw"), 38);
   assert.equal(stockAt(fixedReceipt, "processed", "2F"), 17);
   assert.deepEqual(fixedReceipt.orders, []);
+});
+
+test("dates limit automatic allocation, explicit order selection, and eligible order closure", () => {
+  const ledger = historyFor();
+  const placed = ledger.save(request("order", "future-for-backdated-receipt", { date: "2026-12-01", quantity: 10 })).orders[0];
+  const base = { date: "2026-11-24", quantity: 3 };
+  const linked = request("receive", "future-linked-receipt", { ...base, orderId: placed.id });
+  assert.throws(() => ledger.save(linked), /発注日（2026-12-01）以降/);
+  const unlinked = request("receive", "entirely-unallocated-receipt", { ...base, expectedOrders: [], expectedOrderRemainder: 0 });
+  assert.throws(() => ledger.save(unlinked), /入庫する数量を確認/);
+  const delivered = ledger.save({ ...unlinked, confirmOverReceipt: true });
+  assert.deepEqual(delivered.history[0].orderAllocations, []);
+  assert.equal(delivered.history[0].excessQuantity, 3);
+  assert.equal(stockAt(delivered, "raw"), 36);
+  assert.deepEqual(delivered.orders, [placed]);
+  const undone = ledger.save(cancelRecord("undo-unallocated-receipt", delivered.history[0]));
+  assert.equal(stockAt(undone, "raw"), 33);
+  assert.deepEqual(undone.orders, [placed]);
+
+  const older = ledger.save(request("order", "older-for-dated-receipt", { date: "2026-11-20", quantity: 2 })).orders[1];
+  const same = ledger.save(request("order", "same-day-for-dated-receipt", { date: "2026-11-24", quantity: 4 })).orders[2];
+  const split = ledger.save(request("receive", "dated-fifo-receipt", { ...base, expectedOrderRemainder: 6 }));
+  assert.deepEqual(split.history[0].orderAllocations, [
+    { orderId: older.id, quantity: 2 }, { orderId: same.id, quantity: 1 },
+  ]);
+  const target = split.orders.find(order => order.id === same.id);
+  const closed = ledger.save(request("receive", "dated-close-same-day", {
+    date: target.date, quantity: 1, orderId: target.id, expectedOrderRemainder: 3,
+    expectedOrders: [{ id: target.id, revision: target.revision }], completeOrder: true,
+  }));
+  assert.equal(closed.history[0].closedRemainder, 2);
+  assert.deepEqual(closed.orders, [placed]);
+  assert.deepEqual(ledger.read(), closed);
+});
+
+test("order date edits and reversal cannot move linked active receipts before their purchase", () => {
+  const ledger = historyFor();
+  const original = ledger.save(request("order", "order-date-for-correction", { date: "2026-12-01", quantity: 10 })).orders[0];
+  const edit = editRequest("correct-order-date-earlier", original, { orderDate: "2026-11-20" });
+  const updated = ledger.save(edit).orders[0];
+  const received = ledger.save(request("receive", "linked-to-corrected-order-date", { date: "2026-11-24", orderId: updated.id, quantity: 4 }));
+  const updatedOrder = received.orders[0];
+  assert.throws(() => ledger.save(editRequest("would-contradict-receipt", updatedOrder, { orderDate: "2026-11-25" })), /2026-11-24の入庫が.*ひも付いて/);
+  const earlierOrderEdit = received.history.find(row => row.id === edit.opId);
+  assert.match(earlierOrderEdit.cancellationBlocked, /2026-11-24の入庫が/);
+  assert.throws(() => ledger.save(request("reverseSelected", "would-restore-future-order-date", {
+    targetId: edit.opId, expectedRevision: received.history[0].id,
+  })), /2026-11-24の入庫が/);
+  assert.equal(ledger.read().orders[0].date, "2026-11-20");
+  const undone = ledger.save(cancelRecord("remove-linked-receipt", received.history[0]));
+  const restored = ledger.save(cancelRecord("restore-original-order-date", undone.history.find(row => row.id === edit.opId)));
+  assert.equal(restored.orders[0].date, original.date);
+  assert.equal(restored.orders[0].remaining, 10);
+  assert.equal(stockAt(restored, "raw"), 33);
+  assert.deepEqual(ledger.read(), restored);
+});
+
+test("historical date-inconsistent allocations replay unchanged and new corrections cannot add to them", () => {
+  const ledger = historyFor();
+  const early = ledger.save(request("order", "legacy-receipt-earlier-order", { date: "2026-11-20", quantity: 10 })).orders[0];
+  const future = ledger.save(request("order", "legacy-receipt-future-order", { date: "2026-12-01", quantity: 10 })).orders[1];
+  const legacyReceipt = { request: { ...request("receive", "pre-upgrade-backdated", { date: "2026-11-24", quantity: 15 }), location: "1F", variant: "raw", expectedOrderRemainder: 20 }, ...metadata };
+  ledger.events.push(legacyReceipt);
+  const persisted = ledger.read();
+  const receipt = persisted.history[0];
+  assert.deepEqual(receipt.orderAllocations, [{ orderId: early.id, quantity: 10 }, { orderId: future.id, quantity: 5 }]);
+  const corrected = ledger.save(correctionRequest("adjust-legacy-receipt-quantity", receipt, 17));
+  assert.equal(stockAt(corrected, "raw"), 50);
+  assert.equal(corrected.orders[0].remaining, 5);
+  assert.equal(corrected.history[0].orderChanges, undefined);
+  const cancelled = ledger.save(cancelRecord("undo-corrected-legacy-receipt", corrected.history.find(row => row.id === receipt.id)));
+  assert.deepEqual(cancelled.orders.map(order => order.remaining), [10, 10]);
+  assert.equal(stockAt(cancelled, "raw"), 33);
+  assert.deepEqual(ledger.read(), cancelled);
 });
 
 test("a quick order requires an empty order remainder and can be retried after saving", () => {
@@ -534,12 +608,12 @@ test("a receipt correction uses the original order slots and preserves later rec
   ledger.save(third);
   const latest = ledger.save(request("receive", "later-linked", { orderId: second.opId, quantity: 4 }));
   ledger.save(editRequest("later-order-edit", latest.orders.find(order => order.id === second.opId), {
-    quantity: 12, orderDate: "2026-11-26", note: "確認済み",
+    quantity: 12, orderDate: "2026-11-24", note: "確認済み",
   }));
   const original = ledger.read().history.find(row => row.id === receipt.opId);
   const correction = correctionRequest("correct-allocated-receipt", original, 12);
   assert.deepEqual(CastingStock.previewQuantityCorrection(original, 12).orderChanges, [{
-    orderId: second.opId, date: "2026-11-26", receivedBefore: 4, receivedAfter: 11, remainingBefore: 8, remainingAfter: 1,
+    orderId: second.opId, date: "2026-11-24", receivedBefore: 4, receivedAfter: 11, remainingBefore: 8, remainingAfter: 1,
   }]);
   const corrected = ledger.save(correction);
   assert.equal(stockAt(corrected, "raw"), 51);

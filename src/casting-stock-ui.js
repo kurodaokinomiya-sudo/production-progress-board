@@ -662,14 +662,14 @@
       summary.innerHTML = lines.map((line) => "<div>" + escape(line) + "</div>").join("");
     }
 
-    function receiptExcess(entry, quantity) {
-      return entry.type === "receive" && entry.expectedOrders?.length && Number.isSafeInteger(quantity)
-        ? Math.max(0, quantity - entry.expectedOrderRemainder) : 0;
-    }
-
-    function receiptShortfall(entry, quantity) {
-      return entry.type === "receive" && entry.expectedOrders?.length && Number.isSafeInteger(quantity) && quantity > 0
-        ? Math.max(0, entry.expectedOrderRemainder - quantity) : 0;
+    function receiptReview(allOrders, date, quantity) {
+      const orders = allOrders.filter(order => order.date <= date);
+      const remainder = orderRemainder(orders);
+      return {
+        orders, remainder, futureRemainder: orderRemainder(allOrders) - remainder,
+        excess: allOrders.length && Number.isSafeInteger(quantity) ? Math.max(0, quantity - remainder) : 0,
+        shortfall: Number.isSafeInteger(quantity) && quantity > 0 ? Math.max(0, remainder - quantity) : 0,
+      };
     }
 
     function entry(item, type, selection, orderId = "", slot = "") {
@@ -695,8 +695,8 @@
         renderTable();
         return;
       }
-      const expectedOrders = type === "receive" ? orderVersions(orders) : null;
-      const expectedOrderRemainder = expectedOrders || slot === "procurement" ? remainder : null;
+      const reviewedOrders = type === "receive" ? orders : null;
+      const expectedOrderRemainder = type === "order" && slot === "procurement" ? remainder : null;
       const current = variantTotal(item, variant);
       const max = consuming.has(type) ? current : null;
       const today = options.today();
@@ -718,23 +718,24 @@
         }
         markup += input(label, "quantity", "number", "", numberAttrs + ' required min="' + (type === "count" ? "0" : "1") +
           '"' + (max == null ? "" : ' max="' + max + '"'));
-        if (expectedOrders?.length === 1) {
+        if (reviewedOrders?.length) {
           markup += '<div id="casting-complete-receipt" hidden><label class="bulk-check">' +
             '<input type="checkbox" name="completeOrder" value="1" aria-describedby="casting-short-receipt-note" disabled>今回で入庫を完了</label>' +
             '<p id="casting-short-receipt-note" class="casting-entry-summary"></p></div>';
-        } else if (expectedOrders?.length > 1) {
+        }
+        if (reviewedOrders?.length > 1) {
           markup += '<p id="casting-multiple-receipts" class="casting-entry-summary" hidden>' +
             '今回で完了する発注は、品目詳細の「この発注を入庫」から選べます。</p>';
         }
         if (type === "count") markup += noteField();
         else {
-          markup += '<details class="casting-entry-options"><summary>日付・備考</summary><div class="form-grid">' +
-            input(type === "order" ? "発注日" : "日付", "date", "date", today, "required") +
+          markup += '<details class="casting-entry-options"' + (linked && linked.date > today ? " open" : "") + '><summary>日付・備考</summary><div class="form-grid">' +
+            input(type === "order" ? "発注日" : type === "receive" ? "入庫日" : "日付", "date", "date", today, "required") +
             (type === "order" ? input("入荷予定日（任意）", "dueDate", "date", "") : "") + noteField() + "</div></details>";
         }
       }
       draft = {
-        type, mode: "entry", partId: item.id, variant, destination, selection, slot, orderId, date: today, expectedOrderRemainder, expectedOrders,
+        type, mode: "entry", partId: item.id, variant, destination, selection, slot, orderId, date: today, expectedOrderRemainder, reviewedOrders,
         expectedQuantity: type === "count" ? current : null,
       };
       const suffix = destination && variantSuffix(item, destination);
@@ -754,7 +755,7 @@
     function updateEntrySummary() {
       const summary = find("casting-entry-summary");
       if (!summary || draft?.mode !== "entry") return;
-      const { type, variant, destination, orderId, expectedQuantity, expectedOrderRemainder, expectedOrders } = draft;
+      const { type, variant, destination, orderId, expectedQuantity, expectedOrderRemainder, reviewedOrders } = draft;
       const quantityField = field("quantity");
       const quantity = quantityField?.validity.valid ? quantityField.valueAsNumber : NaN;
       if (type === "correctQuantity") {
@@ -784,41 +785,47 @@
       } else if (type === "order" || type === "receive") {
         const order = orderId && orderFor(orderId);
         const orders = orderId ? (order ? [order] : []) : pendingOrders(item);
-        const remainder = orderRemainder(orders);
-        const shortage = receiptShortfall(draft, quantity);
-        const finish = field("completeOrder");
-        if (finish) {
-          finish.disabled = shortage === 0;
-          if (finish.disabled) finish.checked = false;
-          find("casting-complete-receipt").hidden = finish.disabled;
-          find("casting-short-receipt-note").textContent = shortage ? (finish.checked ? "残り " + qty(shortage) + "個は入荷なしとして完了します。"
-            : "選ぶと残り " + qty(shortage) + "個の入荷待ちを終了します。") : "";
-        }
-        const multiple = find("casting-multiple-receipts");
-        if (multiple) multiple.hidden = shortage === 0;
-        const completeOrder = finish?.checked === true;
-        const warning = find("casting-over-receipt");
-        if (warning) {
-          const excess = receiptExcess(draft, quantity);
-          warning.hidden = excess === 0;
-          warning.textContent = excess ? "発注残より" + qty(excess) + "個多く入庫します。実際に届いた " + qty(quantity) + "個を在庫に加えます。" : "";
-          submit.textContent = excess ? overReceiptLabel : completeOrder ? completeReceiptLabel : submitLabels.receive;
-        }
-        if (expectedOrderRemainder != null && remainder !== expectedOrderRemainder) {
-          changes.push("発注残が " + qty(remainder) + "個に更新されました。操作を選び直してください。");
-          summary.textContent = changes.join(" ／ ");
-          return;
-        }
-        if (expectedOrders && JSON.stringify(orderVersions(orders)) !== JSON.stringify(expectedOrders)) {
-          changes.push("発注内容が更新されました。内容を確認してから操作を選び直してください。");
-          summary.textContent = changes.join(" ／ ");
-          return;
-        }
-        const after = completeOrder ? 0 : type === "order" ? remainder + quantity : Math.max(0, remainder - quantity);
-        changes.push(balanceText("発注残", remainder, after));
         if (type === "receive") {
-          const current = variantTotal(item, variant);
-          changes.push(balanceText(phaseLabel(item, variant), current, current + quantity));
+          const date = field("date").value;
+          const review = receiptReview(reviewedOrders, date, quantity);
+          const { remainder, futureRemainder, excess, shortfall } = review;
+          const linkedDate = orderId ? reviewedOrders[0]?.date : "";
+          const beforeOrder = Boolean(date && linkedDate && date < linkedDate);
+          const finish = field("completeOrder");
+          if (finish) {
+            finish.disabled = !shortfall || review.orders.length !== 1;
+            if (finish.disabled) finish.checked = false;
+            find("casting-complete-receipt").hidden = finish.disabled;
+            find("casting-short-receipt-note").textContent = finish.disabled ? "" : finish.checked
+              ? "残り " + qty(shortfall) + "個は入荷なしとして完了します。"
+              : "選ぶと残り " + qty(shortfall) + "個の入荷待ちを終了します。";
+          }
+          const multiple = find("casting-multiple-receipts");
+          if (multiple) multiple.hidden = !shortfall || review.orders.length < 2;
+          const completeOrder = finish?.checked === true;
+          const warning = find("casting-over-receipt");
+          submit.disabled = beforeOrder;
+          warning.hidden = !date || beforeOrder || excess === 0;
+          warning.textContent = warning.hidden ? "" : "入庫日までの発注残より" + qty(excess) + "個多く入庫します。実際に届いた " + qty(quantity) + "個を在庫に加えます。";
+          submit.textContent = !warning.hidden ? overReceiptLabel : completeOrder ? completeReceiptLabel : submitLabels.receive;
+          const latest = receiptReview(orders, date, quantity);
+          if (!date) changes.push("入庫日を入力してください。");
+          else if (beforeOrder) changes.push("指定した発注の発注日 " + dateLabel(linkedDate) + " 以降の入庫日を入力してください。");
+          else if (JSON.stringify(orderVersions(latest.orders)) !== JSON.stringify(orderVersions(review.orders))) {
+            changes.push("入庫日までの発注残が " + qty(latest.remainder) + "個に更新されました。内容を確認してから操作を選び直してください。");
+          } else {
+            changes.push(balanceText("入庫日までの発注残", remainder, completeOrder ? 0 : Math.max(0, remainder - quantity)));
+            if (futureRemainder) changes.push("入庫日より後の発注残 " + qty(futureRemainder) + "個");
+            const current = variantTotal(item, variant);
+            changes.push(balanceText(phaseLabel(item, variant), current, current + quantity));
+          }
+        } else {
+          const remainder = orderRemainder(orders);
+          if (expectedOrderRemainder != null && remainder !== expectedOrderRemainder) {
+            changes.push("発注残が " + qty(remainder) + "個に更新されました。操作を選び直してください。");
+          } else {
+            changes.push(balanceText("発注残", remainder, remainder + quantity));
+          }
         }
       } else {
         const current = type === "count" ? expectedQuantity : variantTotal(item, variant);
@@ -1014,18 +1021,22 @@
           if (draft.orderId) request.orderId = draft.orderId;
           if (fields.dueDate) request.dueDate = fields.dueDate;
           if (draft.expectedOrderRemainder != null) request.expectedOrderRemainder = draft.expectedOrderRemainder;
-          if (draft.expectedOrders) request.expectedOrders = draft.expectedOrders;
           if (type === "threshold") request.threshold = fields.threshold === "" ? null : Number(fields.threshold);
           else request.quantity = quantity;
           if (type === "count") request.expectedQuantity = draft.expectedQuantity;
-          if (fields.completeOrder && draft.expectedOrders?.length === 1 && receiptShortfall(draft, quantity)) request.completeOrder = true;
-          if (receiptExcess(draft, quantity)) {
-            if (event.submitter !== submit) {
-              submit.focus({ preventScroll: true });
-              setStatus("casting-dialog-status", "届いた数量を確認して「" + overReceiptLabel + "」を押してください。", "error");
-              return;
+          if (type === "receive") {
+            const review = receiptReview(draft.reviewedOrders, request.date, quantity);
+            request.expectedOrderRemainder = review.remainder;
+            request.expectedOrders = orderVersions(review.orders);
+            if (fields.completeOrder && review.orders.length === 1 && review.shortfall) request.completeOrder = true;
+            if (review.excess) {
+              if (event.submitter !== submit) {
+                submit.focus({ preventScroll: true });
+                setStatus("casting-dialog-status", "届いた数量を確認して「" + overReceiptLabel + "」を押してください。", "error");
+                return;
+              }
+              request.confirmOverReceipt = true;
             }
-            request.confirmOverReceipt = true;
           }
         }
       } else if (type === "cancelOrder") {

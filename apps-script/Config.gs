@@ -173,6 +173,7 @@ function normalizePolishing_(value) {
     }
     if (!Number.isSafeInteger(replay.sent) || !Number.isSafeInteger(replay.returned)) throw new Error("研磨履歴の数量が上限を超えています。");
     var normalized = { requestId: event.requestId, action: event.action, quantity: event.quantity, at: event.at };
+    if (Number.isSafeInteger(event.resultVersion) && event.resultVersion > 0) normalized.resultVersion = event.resultVersion;
     if (event.requestedDate !== undefined) normalized.requestedDate = event.requestedDate;
     if (event.recordedAt !== undefined) normalized.recordedAt = event.recordedAt;
     if (event.dateEdits !== undefined) {
@@ -181,7 +182,11 @@ function normalizePolishing_(value) {
           typeof edit.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(edit.date) ||
           !isFinite(Date.parse(edit.previousAt)) || !isFinite(Date.parse(edit.at));
       })) throw new Error("研磨日付の訂正履歴が不正です。管理者に確認してください。");
-      normalized.dateEdits = event.dateEdits.map(function(edit) { return { requestId: edit.requestId, date: edit.date, previousAt: edit.previousAt, at: edit.at }; });
+      normalized.dateEdits = event.dateEdits.map(function(edit) {
+        var entry = { requestId: edit.requestId, date: edit.date, previousAt: edit.previousAt, at: edit.at };
+        if (Number.isSafeInteger(edit.resultVersion) && edit.resultVersion > 0) entry.resultVersion = edit.resultVersion;
+        return entry;
+      });
     }
     if (event.action === "return") returnedEvents[event.requestId] = normalized;
     if (event.action === "undo-return") normalized.returnRequestId = event.returnRequestId;

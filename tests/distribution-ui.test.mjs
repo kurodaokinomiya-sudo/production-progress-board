@@ -31,7 +31,7 @@ function harness() {
     setTimeout, clearTimeout,
   });
   const sourceWithoutStartup = appSource.slice(0, appSource.indexOf("async function init()"));
-  vm.runInContext(`${sourceWithoutStartup}\nglobalThis.__test = { state, api, distributionJobs, distributionPrintMarkup, saveDistributionAssignee, printDistribution, configuredDistributionAssignees, distributionAssigneeOptions, distributionWorkloads, distributionQuantityLabel, setDistributionMonth, changeDistributionMonth, distributionPeriodLabel, distributionPrintJobs, renderDistributionWorkspace };`, context);
+  vm.runInContext(`${sourceWithoutStartup}\nglobalThis.__test = { state, api, distributionJobs, distributionPrintMarkup, saveDistributionAssignee, printDistribution, prepareBrowserPrint, finishDistributionPrint, configuredDistributionAssignees, distributionAssigneeOptions, distributionWorkloads, distributionQuantityLabel, setDistributionMonth, changeDistributionMonth, distributionPeriodLabel, distributionPrintJobs, renderDistributionWorkspace };`, context);
   context.__test.state.distributionMonth = "2026-04";
   context.__test.state.access = { email: "editor@example.com", role: "editor", canEdit: true };
   context.renderDistributionWorkspace = () => {};
@@ -258,6 +258,53 @@ test("未定案件しかないと印刷せず、印刷時は画面の担当フ�
   assert.doesNotMatch(elements.get("#distribution-print-sheet").innerHTML, /製品toyut|製品unknown/);
 });
 
+test("標準印刷は前月のアプリ印刷やキャンセル後の期間・担当・並び順を使わない", async () => {
+  const { context, ui, elements, printed } = harness();
+  context.fitDistributionToPage = () => {};
+  ui.state.activeView = "distribution";
+  ui.state.jobs = [
+    job("dec", "2026-12-18", { serialNo: "DEC-301", distributionAssignee: "黒田", quantity: 3 }),
+    job("jan", "2027-01-14", { serialNo: "JAN-401", distributionAssignee: "黒田", quantity: 4 }),
+    job("jan-earlier-serial", "2027-01-27", { serialNo: "JAN-400", distributionAssignee: "黒田", quantity: 2 }),
+    job("different-assignee", "2027-01-01", { serialNo: "JAN-111", distributionAssignee: "豊", quantity: 6 }),
+  ];
+  ui.setDistributionMonth("start", "2026-12");
+  const markup = () => elements.get("#distribution-print-sheet").innerHTML;
+  await ui.printDistribution();
+  assert.equal(printed.classes.has("is-printing-distribution"), false);
+  assert.match(markup(), /DEC-301/);
+
+  ui.changeDistributionMonth(1);
+  ui.state.distributionFilter = "黒田";
+  ui.state.distributionSort = "serial";
+  ui.prepareBrowserPrint();
+  assert.equal(printed.classes.has("is-printing-distribution"), true);
+  assert.match(markup(), /2027年1月納期.*数量合計 6丁 · 月→連番順/);
+  assert.match(markup(), /JAN-400.*JAN-401/);
+  assert.doesNotMatch(markup(), /DEC-301|JAN-111/);
+  ui.finishDistributionPrint();
+
+  ui.state.distributionFilter = "未定";
+  ui.prepareBrowserPrint();
+  assert.equal(markup(), "");
+  assert.equal(printed.classes.has("is-printing-distribution"), false);
+  assert.equal(ui.state.printMode, "");
+  assert.equal(ui.state.jobs.every(entry => entry.labelPrintStatus === "waiting"), true);
+});
+
+test("ラベルの印刷中は標準印刷の配布表準備が割り込まない", () => {
+  const { context, ui, elements, printed } = harness();
+  context.fitDistributionToPage = () => {};
+  ui.state.activeView = "distribution";
+  ui.state.printMode = "labels";
+  ui.state.jobs = [job("order", "2026-04-01", { distributionAssignee: "黒田" })];
+  ui.prepareBrowserPrint();
+  assert.equal(printed.classes.has("is-printing-labels"), true);
+  assert.equal(printed.classes.has("is-printing-distribution"), false);
+  assert.equal(elements.get("#distribution-print-sheet"), undefined);
+  assert.equal(ui.state.jobs[0].labelPrintStatus, "waiting");
+});
+
 test("印刷表は納期順の単一表に連番を含む8列と担当別丁数を載せ、文字列をHTMLエスケープする", () => {
   const { ui } = harness();
   ui.state.distributionSort = "due";
@@ -410,9 +457,12 @@ test("配布表の印刷は保留中のラベル確認・ラベル選択を保�
   ui.state.jobs = [job("print", "2026-04-11", { distributionAssignee: "豊" })];
   ui.state.labelPrintSelection.add("print");
   ui.state.labelPrintPendingConfirmation = [{ id: "print", version: 2 }];
+  let activeMode = "";
+  context.window.print = () => { printed.count += 1; activeMode = ui.state.printMode; };
   await ui.printDistribution();
   assert.equal(printed.count, 1);
-  assert.equal(ui.state.printMode, "distribution");
+  assert.equal(activeMode, "distribution");
+  assert.equal(ui.state.printMode, "");
   assert.match(elements.get("#distribution-print-sheet").innerHTML, /<td>豊<\/td>/);
   assert.equal(ui.state.labelPrintSelection.has("print"), true);
   assert.equal(ui.state.labelPrintPendingConfirmation.length, 1);

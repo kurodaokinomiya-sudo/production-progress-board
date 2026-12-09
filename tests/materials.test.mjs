@@ -392,7 +392,7 @@ test("partial receipt changes stock and outstanding atomically; cancellation aff
   assert.throws(() => h.context.receiveMaterialOrder({ ...receipt, quantity: 2 }), /同じリクエストID/);
   assert.throws(() => h.context.receiveMaterialOrder({ ...receipt, requestId: "zero", quantity: 0 }), /数量/);
   assert.throws(() => h.context.cancelMaterialOrder({ requestId: "cancel", orderId: id, date: "2026-10-23", note: "" }), /理由/);
-  snapshot = h.context.cancelMaterialOrder({ requestId: "cancel", orderId: id, date: "2026-10-23", note: "残数不要" });
+  snapshot = h.context.cancelMaterialOrder({ requestId: "cancel", orderId: id, date: "2026-10-23", note: "残数不要", expectedOrder: reviewedMaterialOrder(snapshot.orders[0]) });
   assert.equal(snapshot.orders[0].remainingQuantity, 0);
   assert.equal(snapshot.orders[0].canceledQuantity, 7);
   assert.deepEqual(copy(snapshot.history.filter(event => event.action === "receive" && event.orderId === id).map(event => [event.materialId, event.date, event.quantity])), [["CK021", "2026-10-22", 3]]);
@@ -400,6 +400,63 @@ test("partial receipt changes stock and outstanding atomically; cancellation aff
   assert.equal(snapshot.materials.find(item => item.id === "CK021").onOrderQuantity, 0);
   assert.throws(() => h.context.receiveMaterialOrder({ ...receipt, requestId: "after-cancel" }), /取り消されています/);
   assert.throws(() => h.context.updateMaterialOrder({ requestId: "edit-canceled", orderId: id, quantity: 12, expectedDate: "2026-11-02" }), /取り消されています/);
+});
+
+function reviewedMaterialOrder({ revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity }) {
+  return { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity };
+}
+
+test("a material cancellation checks the part of the purchase shown before another terminal edits it", () => {
+  const h = harness();
+  const original = h.context.saveMaterialOrder({ requestId: "purchase-to-cancel", materialId: "CK001", orderDate: "2026-11-20", expectedDate: "2026-12-02", quantity: 10 }).orders[0];
+  const cancel = { requestId: "cancel-viewed-purchase", orderId: original.id, date: "2026-12-03", note: "表示された発注残を取り消す", expectedOrder: reviewedMaterialOrder(original) };
+  h.state.beforeLock = () => {
+    const updated = h.context.MaterialInventory.prepareMutation("editOrder", {
+      requestId: "changed-purchase", orderId: original.id, quantity: 30, expectedDate: "2026-12-02", expectedRevision: original.revision,
+    }, { events: h.context.readMaterialEvents_(), id: "other-device-edit", at: timestamp });
+    h.context.appendMaterialEvents_([updated.event]);
+  };
+  assert.throws(() => h.context.cancelMaterialOrder(cancel), /別の端末で.*発注残30/);
+  const snapshot = h.context.getMaterialInventory();
+  assert.equal(snapshot.orders[0].remainingQuantity, 30);
+  assert.equal(snapshot.orders[0].canceledQuantity, 0);
+  assert.equal(snapshot.history.filter(entry => entry.action === "cancel").length, 0);
+  assert.equal(snapshot.materials.find(material => material.id === "CK001").stockQuantity, 28);
+});
+
+test("material cancellations require current receipt totals, preserve prior receipts and handle lost responses", () => {
+  const h = harness();
+  const original = h.context.saveMaterialOrder({ requestId: "purchase-with-partial", materialId: "CK021", orderDate: "2026-10-20", expectedDate: "2026-10-24", quantity: 10 }).orders[0];
+  const cancel = { requestId: "cancel-after-partial", orderId: original.id, date: "2026-10-23", note: "残数を取り消す" };
+  assert.throws(() => h.context.cancelMaterialOrder(cancel), /確認.*発注残|発注残を確認/);
+  const receipt = h.context.receiveMaterialOrder({ requestId: "partial-for-cancel", orderId: original.id, date: "2026-10-22", quantity: 3 });
+  assert.throws(() => h.context.cancelMaterialOrder({ ...cancel, expectedOrder: reviewedMaterialOrder(original) }), /別の端末で.*入庫済3.*発注残7/);
+  const payload = { ...cancel, expectedOrder: reviewedMaterialOrder(receipt.orders[0]) };
+  h.state.failFlush = true;
+  assert.throws(() => h.context.cancelMaterialOrder(payload), /reply lost/);
+  const canceled = h.context.cancelMaterialOrder(payload);
+  assert.equal(canceled.orders[0].canceledQuantity, 7);
+  assert.equal(canceled.orders[0].remainingQuantity, 0);
+  assert.equal(canceled.orders[0].receivedQuantity, 3);
+  assert.equal(canceled.materials.find(material => material.id === "CK021").stockQuantity, 3);
+  assert.equal(canceled.history.filter(entry => entry.action === "cancel").length, 1);
+  assert.throws(() => h.context.cancelMaterialOrder({ ...payload, requestId: "other-terminal-cancel" }), /別の端末で.*発注残0.*取消済7/);
+  assert.throws(() => h.context.cancelMaterialOrder({ ...payload, note: "訂正" }), /同じリクエストID/);
+  assert.throws(() => h.context.cancelMaterialOrder({ ...payload, expectedOrder: reviewedMaterialOrder(original) }), /同じリクエストID/);
+});
+
+test("a previously committed cancellation can still retry with its legacy request shape", () => {
+  const h = harness();
+  const order = h.context.saveMaterialOrder({ requestId: "legacy-purchase", materialId: "CK021", orderDate: "2026-10-20", expectedDate: "2026-10-24", quantity: 10 }).orders[0];
+  const payload = { requestId: "legacy-cancel", orderId: order.id, date: "2026-10-23", note: "入荷なし" };
+  const events = h.context.readMaterialEvents_();
+  h.context.withDocumentLock_(() => h.context.appendMaterialEvents_([{
+    id: "legacy-cancel-row", ...payload, action: "cancel", materialId: order.materialId, quantity: order.remainingQuantity, at: timestamp,
+    requestHash: h.context.MaterialInventory.hash({ action: "cancel", orderId: payload.orderId, date: payload.date, note: payload.note }),
+  }]));
+  assert.equal(h.context.readMaterialEvents_().length, events.length + 1);
+  assert.equal(h.context.cancelMaterialOrder(payload).orders[0].remainingQuantity, 0);
+  assert.equal(h.context.readMaterialEvents_().length, events.length + 1);
 });
 
 test("over-receipts and late additional receipts retain full actual quantities and dates after rereading", () => {
@@ -413,7 +470,7 @@ test("over-receipts and late additional receipts retain full actual quantities a
   h.context.receiveMaterialOrder(final);
   h.context.receiveMaterialOrder(final);
   h.context.receiveMaterialOrder(late);
-  assert.throws(() => h.context.cancelMaterialOrder({ requestId: "cancel-fulfilled", orderId, date: "2026-10-27", note: "不要" }), /発注残/);
+  assert.throws(() => h.context.cancelMaterialOrder({ requestId: "cancel-fulfilled", orderId, date: "2026-10-27", note: "不要", expectedOrder: reviewedMaterialOrder(h.inventory().orders[0]) }), /取り消せる発注残/);
   const fresh = copy(h.inventory());
   assert.equal(fresh.orders.length, 1);
   assert.equal(fresh.orders[0].id, orderId);

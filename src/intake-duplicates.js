@@ -76,12 +76,47 @@ var IntakeDuplicates = (function () {
     var parsed = Object.assign(Object.create(null), candidate.parsed);
     // An approval retry may have recorded the duplicate audit before saving the job.
     delete parsed._duplicateApproval;
+    delete parsed._approval;
     var content = [candidate.id, candidate.updatedAt || "", candidate.sourceType || "",
       candidate.sourceRef || "", candidate.originalText || "", parsed];
     return hash(JSON.stringify(content, function(key, value) {
       if (!value || typeof value !== "object" || Array.isArray(value)) return value;
       return Object.fromEntries(Object.keys(value).sort().map(function(name) { return [name, value[name]]; }));
     }));
+  }
+
+  var approvalTextFields = ["customer", "product", "productCode", "dueDate", "serialNo", "category",
+    "specLength", "specShape", "bladeWidth", "note", "externalOrderNo", "externalLineNo"];
+  var learningFields = ["product", "productCode", "category", "specLength", "specShape", "bladeWidth"];
+  var approvalConflictMessage = "この候補は別の内容で反映されています。入力は保持しています。反映済みの案件と照合してください。";
+
+  function approvalOrder(input, parsed) {
+    input = input || {};
+    var order = {};
+    approvalTextFields.forEach(function(field) { order[field] = text(input[field]); });
+    var external = identity(parsed);
+    order.externalOrderNo = external.externalOrderNo || order.externalOrderNo;
+    order.externalLineNo = external.externalLineNo || order.externalLineNo;
+    order.quantity = input.quantity;
+    order.stockPlannedQuantity = input.stockPlannedQuantity;
+    return order;
+  }
+
+  function approvalContent(order) {
+    return approvalTextFields.map(function(field) { return text(order[field]); })
+      .concat(Number(order.quantity), Number(order.stockPlannedQuantity || 0));
+  }
+
+  function approvalChoices(request) {
+    var learnProduct = request.learnProduct === true;
+    return { learnProduct: learnProduct, learnNote: learnProduct && request.learnNote === true,
+      editedFields: learnProduct && Array.isArray(request.editedFields) ? learningFields.filter(function(field) {
+        return request.editedFields.indexOf(field) >= 0;
+      }) : null };
+  }
+
+  function approvalSignature(order, choices) {
+    return JSON.stringify([approvalContent(order), choices.learnProduct, choices.learnNote, choices.editedFields]);
   }
 
   function inspect(options) {
@@ -133,6 +168,8 @@ var IntakeDuplicates = (function () {
   }
 
   return Object.freeze({
-    identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision
+    identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision,
+    approvalOrder: approvalOrder, approvalContent: approvalContent, approvalChoices: approvalChoices,
+    approvalSignature: approvalSignature, approvalConflictMessage: approvalConflictMessage
   });
 }());

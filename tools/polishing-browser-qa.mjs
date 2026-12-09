@@ -87,13 +87,27 @@ try {
   assert.equal(await finishButton("DEMO-003").locator("small").textContent(), "取り付け");
   assert.match(await finishButton("DEMO-002").getAttribute("aria-label"), /取り付け（進行中）/);
   assert.match(await finishButton("DEMO-003").getAttribute("aria-label"), /取り付け（進行中）/);
+  const workingCell = page.locator('#orders-workspace button[data-order-id="DEMO-002"][data-stage-key="heat"]');
+  assert.equal(await workingCell.locator("small").textContent(), "進行中");
+  const backgroundColor = (cell) => cell.evaluate(async (button) => {
+    await Promise.allSettled(button.getAnimations().map((animation) => animation.finished));
+    return getComputedStyle(button).backgroundColor;
+  });
+  let lightAttachingColor;
   for (const colorScheme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme });
-    const polishingColor = await finishButton("DEMO-004").evaluate((button) => getComputedStyle(button).backgroundColor);
-    const attachingColor = await finishButton("DEMO-002").evaluate((button) => getComputedStyle(button).backgroundColor);
-    const existingColor = await finishButton("DEMO-003").evaluate((button) => getComputedStyle(button).backgroundColor);
+    const attachingCell = finishButton("DEMO-002");
+    const [attachingColor, existingColor, polishingColor, workingColor] = await Promise.all([
+      attachingCell, finishButton("DEMO-003"), finishButton("DEMO-004"), workingCell,
+    ].map(backgroundColor));
+    assert.notEqual(workingColor, attachingColor, `${colorScheme}: 進行中と取り付けは異なる色で表示する`);
     assert.notEqual(polishingColor, attachingColor, `${colorScheme}: 研磨中と取り付けは異なる色で表示する`);
-    assert.equal(existingColor, attachingColor, `${colorScheme}: 既存の取り付けにも進行中と同じ色を使う`);
+    assert.equal(existingColor, attachingColor, `${colorScheme}: 既存の取り付けにも同じ専用色を使う`);
+    if (colorScheme === "light") lightAttachingColor = attachingColor;
+    else assert.notEqual(attachingColor, lightAttachingColor, "ダーク表示では取り付け色も切り替える");
+    await attachingCell.hover();
+    assert.notEqual(await backgroundColor(attachingCell), attachingColor, `${colorScheme}: ホバーを表示する`);
+    await page.mouse.move(0, 0);
   }
   const orders = page.locator('[data-view-panel="orders"]');
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]) {
@@ -124,8 +138,8 @@ try {
   await page.locator('[data-action="close-process-dialog"]').first().click();
   assert.equal(await page.locator("#process-dialog").isVisible(), false, "既定値の表示は未保存の変更として扱わない");
   await page.locator('[data-view-panel="orders"] [data-action="show-polishing-order"][data-order-id="DEMO-004"]').click();
-  await page.locator('[data-polishing-row="DEMO-004"] .polishing-history summary').click();
-  await page.locator('[data-action="cancel-polishing-send"][data-order-id="DEMO-004"]').click();
+  await page.locator('[data-polishing-row="DEMO-004"] [data-action="open-polishing-history"]').click();
+  await page.locator('#polishing-history-dialog [data-action="cancel-polishing-send"]').click();
   assert.equal(await page.locator("#polishing-form input[type='number']").count(), 0);
   await page.locator("#polishing-submit-button").click();
   await page.locator("#polishing-dialog").waitFor({ state: "hidden" });
@@ -158,8 +172,51 @@ try {
   await page.waitForFunction(() => JSON.parse(localStorage.getItem("production-board-demo-v2")).jobs.find((job) => job.id === "DEMO-006").polishing.returnedQuantity === 2);
   assert.equal((await storedJobs()).find((job) => job.id === "DEMO-006").stages.finish.status, "working");
   assert.equal(await page.locator("#completed-nav-count").textContent(), "1");
+
+  await page.setViewportSize({ width: 768, height: 1024 });
+  const editRecord = page.locator('[data-polishing-row="DEMO-006"] [data-action="open-polishing-history"]');
+  assert.equal(await editRecord.textContent(), "修正");
+  await editRecord.press("Enter");
+  const history = page.locator("#polishing-history-dialog");
+  assert.equal(await history.getByRole("heading").textContent(), "研磨記録を修正");
+  await history.getByRole("button", { name: /戻り日を訂正.*2丁/ }).click();
+  assert.equal(await history.isVisible(), false);
+  const returnDate = dispatch.getByLabel("戻り日", { exact: true });
+  assert.equal(await returnDate.inputValue(), "2026-09-29");
+  await returnDate.fill("2026-09-30");
+  await dispatch.getByRole("button", { name: "戻り日を変更", exact: true }).click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("production-board-demo-v2")).jobs.find((job) => job.id === "DEMO-006").polishing.history[1].dateEdits?.at(-1)?.date === "2026-09-30");
+
+  await view("orders");
+  await orders.locator('button.ledger-product[data-order-id="DEMO-006"]').click();
+  await page.locator('#ledger-detail-dialog [data-action="open-polishing-history"]').click();
+  assert.match(await history.innerText(), /日付訂正済み/);
+  await history.getByRole("button", { name: /発送日を訂正.*2丁/ }).click();
+  assert.equal(await dispatchDate.inputValue(), "2026-09-28");
+  await dispatchDate.fill("2026-09-27");
+  await dispatch.getByRole("button", { name: "発送日を変更", exact: true }).click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("production-board-demo-v2")).jobs.find((job) => job.id === "DEMO-006").polishing.history[0].dateEdits?.at(-1)?.date === "2026-09-27");
+
+  await view("polishing");
+  await editRecord.click();
+  await history.getByRole("button", { name: /直前の戻り2丁を取り消し/ }).click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("production-board-demo-v2")).jobs.find((job) => job.id === "DEMO-006").polishing.history.at(-1).action === "undo-return");
+  await page.locator('[data-polishing-select-id="DEMO-006"]').check();
+  await page.locator("#polishing-return-date").fill("2026-09-28");
+  await page.locator("#polishing-return-button").click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("production-board-demo-v2")).jobs.find((job) => job.id === "DEMO-006").polishing.history.at(-1).requestedDate === "2026-09-28");
+  await page.reload();
+  await page.locator("#orders-workspace .ledger-viewport").waitFor();
+  await view("polishing");
+  await page.locator("#polishing-filter").selectOption("all");
+  await editRecord.click();
+  const restored = (await storedJobs()).find((job) => job.id === "DEMO-006");
+  assert.equal(restored.polishing.returnedQuantity, 2);
+  assert.deepEqual(restored.polishing.history.map((event) => event.action), ["send", "return", "undo-return", "return"]);
+  assert.match(await history.innerText(), /取消済み/);
+  await page.screenshot({ path: path.join(output, "tablet-backdated-return-after-undo.png"), fullPage: true });
   assert.deepEqual(errors, []);
-  console.log(JSON.stringify({ result: "passed", oneClickSend: true, backdatedDispatch: true, shippingBadge: true, wholeJobBulkReturn: true, finishGuard: true, finalFinish: true, cancel: true, tablet: true, labelMetadataPreserved: true, screenshots: output }));
+  console.log(JSON.stringify({ result: "passed", oneClickSend: true, backdatedDispatch: true, directDateCorrection: true, backdatedReturnAfterUndo: true, shippingBadge: true, wholeJobBulkReturn: true, finishGuard: true, finalFinish: true, cancel: true, tablet: true, labelMetadataPreserved: true, screenshots: output }));
 } finally {
   await browser.close();
 }

@@ -254,6 +254,6 @@ test("N03 audited mutation families all recheck their required permission inside
     const source = await readFile(new URL(`../apps-script/${file}`, import.meta.url), "utf8");
     const start = source.indexOf(`function ${name}(`), next = source.indexOf("\nfunction ", start + 1);
     const body = source.slice(start, next < 0 ? undefined : next);
-    assert.match(body, new RegExp(`with(?:Document|CustomerRules)Lock_\\(function\\s*\\(\\)\\s*\\{\\s*(?:access\\s*=\\s*)?${permission}\\(\\)`), `${file}:${name} must acquire fresh access at its protected boundary`);
+    assert.match(body, new RegExp(`with(?:Document|CustomerRules)Lock_\\(function\\s*\\(\\)\\s*\\{\\s*(?:(?:var\\s+)?access\\s*=\\s*)?${permission}\\(\\)`), `${file}:${name} must acquire fresh access at its protected boundary`);
   }
 });

@@ -170,7 +170,8 @@
       Array.from(form.elements || []).forEach((input) => { input.disabled = pending || !editable || (isExclusion(draft?.action) && ["materialId", "date", "quantity", "expectedDate", "note"].includes(input.name)); });
       dialog.querySelectorAll?.('[data-material-action="close"]').forEach((button) => { button.disabled = pending; });
       form.setAttribute?.("aria-busy", String(pending));
-      text("#material-submit", pending ? "反映中…" : attempt?.failed ? "同じ内容で再試行" : OPERATIONS[draft?.action]?.submit || "保存");
+      const retrying = attempt?.failed && (draft?.action !== "cancel" || !attempt.conflict);
+      text("#material-submit", pending ? "反映中…" : retrying ? "同じ内容で再試行" : OPERATIONS[draft?.action]?.submit || "保存");
     }
 
     function renderHistory() {
@@ -390,7 +391,7 @@
         return;
       }
       const material = materialFor(field("materialId")?.value || draft.materialId);
-      const order = orderFor(draft.orderId);
+      const order = draft.cancelOrder || orderFor(draft.orderId);
       const balance = material ? `現在庫 ${quantity(material.stockQuantity)} セット` : "";
       const orderSummary = order ? `発注日 ${dateLabel(order.orderDate)} / 発注 ${quantity(order.quantity)} / 入庫済 ${quantity(order.receivedQuantity)} / 発注残 ${quantity(order.remainingQuantity)} セット` : balance;
       text("#material-dialog-summary", [materialName(material), orderSummary, draft.action === "cancel" ? "未入庫の残数をすべて取り消します。入庫済みの在庫は変わりません。" : ""].filter(Boolean).join(" · "));
@@ -437,13 +438,16 @@
       }
       const selected = materialFor(order?.materialId || button?.dataset.materialId || recovered?.draft.materialId) || snapshot.materials[0];
       if (!selected || (isOrderAction(action) && !orderAllows(action, order) && !recovered)) return;
-      form.reset?.();
       const editing = action === "editOrder";
+      const reconfirmCancellation = action === "cancel" && recovered?.attempt?.conflict;
+      if (reconfirmCancellation && !orderAllows(action, order)) return;
+      form.reset?.();
       draft = {
         action, materialId: selected.id, orderId: order?.id || "",
         ...(editing ? { expectedRevision: recovered?.draft.expectedRevision ?? String(order.revision || ""), orderDate: order.orderDate } : {}),
+        ...(action === "cancel" ? { cancelOrder: (!reconfirmCancellation && recovered?.draft.cancelOrder) || { ...order } } : {}),
       };
-      attempt = recovered?.attempt || null;
+      attempt = reconfirmCancellation ? null : recovered?.attempt || null;
       const operation = OPERATIONS[action];
       text("#material-dialog-title", operation.title);
       text("#material-date-label", editing ? "" : `${operation.date}（必須）`);
@@ -471,7 +475,7 @@
       field("note").required = ["adjust", "cancel"].includes(action);
       field("note").value = "";
       if (recovered) Object.entries(recovered.values).forEach(([name, value]) => { if (field(name)) field(name).value = value; });
-      setStatus("#material-form-status", recovered?.message || "", recovered ? "error" : "");
+      setStatus("#material-form-status", reconfirmCancellation ? "最新の発注残を確認してから取り消してください。" : recovered?.message || "", recovered && !reconfirmCancellation ? "error" : "");
       updateDialogSummary();
       renderControls();
       showDialog();
@@ -495,10 +499,18 @@
       if (action !== "editOrder" && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`${OPERATIONS[action].date}を入力してください。`);
       if (["adjust", "cancel"].includes(action) && !note) throw new Error("理由を入力してください。");
       if (action !== "cancel" && (!amountText || !Number.isSafeInteger(amount) || (action === "adjust" ? amount === 0 : amount <= 0))) throw new Error(action === "adjust" ? "増減数量を0以外の整数で入力してください。" : "数量を1以上の整数で入力してください。");
+      if (action === "cancel") {
+        if (attempt?.conflict) throw new Error(query("#material-form-status")?.textContent || "最新の発注内容を確認してください。");
+        const { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity } = draft.cancelOrder;
+        return {
+          orderId: draft.orderId, date, note,
+          expectedOrder: { revision: String(revision || ""), quantity: number(quantity), receivedQuantity: number(receivedQuantity), remainingQuantity: number(remainingQuantity), canceledQuantity: number(canceledQuantity) },
+        };
+      }
       if (isOrderAction(action)) {
         const payload = action === "editOrder"
           ? { orderId: draft.orderId, quantity: amount, expectedDate: readExpectedDate(draft.orderDate), expectedRevision: draft.expectedRevision }
-          : { orderId: draft.orderId, date, ...(action === "receive" ? { quantity: amount } : {}), note };
+          : { orderId: draft.orderId, date, quantity: amount, note };
         const retrying = attempt?.failed && attempt.signature === `${action}:${JSON.stringify(payload)}`;
         const order = orderFor(draft.orderId);
         if (!retrying && !orderAllows(action, order)) throw new Error("対象の発注を確認できません。在庫を更新して開き直してください。");
@@ -546,7 +558,11 @@
         request.conflict = /別の端末で/.test(error?.message || "");
         if (permitted()) {
           const unknown = error?.name === "TypeError" || /network|fetch|通信|接続|timeout|タイムアウト|応答/i.test(`${error?.code || ""} ${error?.message || ""}`);
-          const message = unknown ? `通信結果を確認できません。反映済みの可能性があります。入力を変えずに再試行すると、同じ操作として確認します。${error?.message ? ` ${error.message}` : ""}` : `保存できませんでした。入力を確認して再試行してください。${error?.message ? ` ${error.message}` : ""}`;
+          const cancellationConflict = action === "cancel" && request.conflict;
+          if (cancellationConflict) refreshQueued = true;
+          const message = cancellationConflict ? error.message
+            : unknown ? `通信結果を確認できません。反映済みの可能性があります。入力を変えずに再試行すると、同じ操作として確認します。${error?.message ? ` ${error.message}` : ""}`
+            : `保存できませんでした。入力を確認して再試行してください。${error?.message ? ` ${error.message}` : ""}`;
           setStatus(status, message, "error");
           onFailed?.();
           notifyError(message);

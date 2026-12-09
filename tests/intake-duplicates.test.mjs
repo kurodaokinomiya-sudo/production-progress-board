@@ -60,6 +60,9 @@ function harness() {
       calls.logs.push({ action, entityType, entityId, detail: copy(detail) });
       tables.get(context.APP.SHEETS.LOG).push([new Date().toISOString(), action, entityType, entityId, "owner", JSON.stringify(detail)]);
     },
+    loggedRequestEntityIds_: (action, entityType, requestId) => new Set(calls.logs
+      .filter(log => log.action === action && log.entityType === entityType && log.detail.requestId === requestId)
+      .map(log => log.entityId)),
   });
   function addCandidate(parsed = order(), extras = {}) {
     return context.withDocumentLock_(() => context.appendIntake_({ parsed, status: "pending", sourceType: "text", sourceRef: `source-${++uuid}`, ...extras }));
@@ -148,8 +151,9 @@ test("明示した別注文だけ追加し事実を履歴へ残し同じ候補�
   const saved = h.context.approveIntake(request);
   assert.ok(saved.id);
   assert.equal(h.context.readJobs_().length, 2);
-  const retry = h.context.approveIntake({ intakeId: candidate.id, order: {} });
+  const retry = h.context.approveIntake(request);
   assert.equal(retry.id, saved.id);
+  assert.equal(h.context.approveIntake(h.request(candidate, { ...candidate.parsed, quantity: 9 })).code, "INTAKE_APPROVAL_CONFLICT");
   assert.equal(h.context.readJobs_().length, 2);
   const logs = h.calls.logs.filter((log) => log.action === "intake.add_separate");
   assert.equal(logs.length, 1);
@@ -203,10 +207,11 @@ test("別注文確認後に候補状態の保存が失敗しても再試行は�
   const original = h.context.updateIntakeStatus_;
   let fail = true;
   h.context.updateIntakeStatus_ = (...args) => { if (fail) { fail = false; throw new Error("候補状態保存失敗"); } return original(...args); };
-  assert.throws(() => h.context.approveIntake(h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature })), /候補状態保存失敗/);
+  const request = h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature });
+  assert.throws(() => h.context.approveIntake(request), /候補状態保存失敗/);
   assert.equal(h.context.readJobs_().length, 2);
   assert.equal(h.context.readIntake_().at(-1).status, "pending");
-  const retry = h.context.approveIntake({ intakeId: candidate.id, order: {} });
+  const retry = h.context.approveIntake(request);
   assert.ok(retry.id);
   assert.equal(h.context.readJobs_().length, 2);
   assert.equal(h.context.readIntake_().at(-1).status, "approved");
@@ -237,16 +242,17 @@ test("案件作成後の別注文履歴保存失敗は再試行で補完し同�
     if (args[0] === "intake.add_separate" && fail) { fail = false; throw new Error("別注文履歴保存失敗"); }
     return appendLog(...args);
   };
-  assert.throws(() => h.context.approveIntake(h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature })), /別注文履歴保存失敗/);
+  const request = h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature });
+  assert.throws(() => h.context.approveIntake(request), /別注文履歴保存失敗/);
   assert.equal(h.context.readJobs_().length, 2);
   assert.equal(h.context.readIntake_().at(-1).status, "pending");
   assert.equal(h.calls.logs.filter((log) => log.action === "intake.add_separate").length, 0);
-  const retry = h.context.approveIntake({ intakeId: candidate.id, order: {} });
+  const retry = h.context.approveIntake(request);
   assert.ok(retry.id);
   assert.equal(h.context.readJobs_().length, 2);
   assert.equal(h.context.readIntake_().at(-1).status, "approved");
   assert.equal(h.calls.logs.filter((log) => log.action === "intake.add_separate").length, 1);
-  h.context.approveIntake({ intakeId: candidate.id, order: {} });
+  h.context.approveIntake(request);
   assert.equal(h.calls.logs.filter((log) => log.action === "intake.add_separate").length, 1);
 });
 

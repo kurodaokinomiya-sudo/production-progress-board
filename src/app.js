@@ -499,8 +499,22 @@ class MockApi {
   async getFinishedStock() {
     if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
     if (!globalThis.FinishedStock) throw new Error("Tezoe製品在庫を読み込み直してください。");
-    const data = this.read();
-    return FinishedStock.snapshot({ jobs: data.jobs, events: data.finishedStockEvents || [] });
+    const readSnapshot = () => {
+      if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
+      const data = this.read();
+      if (this.reconcileStockFulfillments(data)) this.write(data);
+      return FinishedStock.snapshot({ jobs: data.jobs, events: data.finishedStockEvents || [] });
+    };
+    if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, readSnapshot);
+    return readSnapshot();
+  }
+
+  reconcileStockFulfillments(data) {
+    const reversals = FinishedStock.fulfillmentReversals(data.jobs, data.finishedStockEvents || []);
+    if (!Object.keys(reversals).length) return false;
+    data.jobs = data.jobs.map((job) => reversals[job.id]
+      ? { ...FinishedStock.reopenFulfilledJob(job), version: job.version + 1, updatedAt: new Date().toISOString() } : job);
+    return true;
   }
 
   async mutateFinishedStock(action, payload) {
@@ -514,12 +528,9 @@ class MockApi {
         jobs: data.jobs, events, at: new Date().toISOString(),
         actor: state.access.email || "owner@example.com", id: `STOCK-${crypto.randomUUID()}`,
       });
-      if (prepared.event) {
-        data.finishedStockEvents = [...events, prepared.event];
-        if (action !== "note") data.jobs = data.jobs.map((job) => job.completionKind === "stock_fulfillment" && job.shippingStatus === "shipped" && !FinishedStock.fulfillment(job, data.finishedStockEvents)
-          ? { ...job, shippingStatus: "not_ready", completionKind: "", completedAt: "", version: job.version + 1, updatedAt: new Date().toISOString() } : job);
-        this.write(data);
-      }
+      if (prepared.event) data.finishedStockEvents = [...events, prepared.event];
+      const repaired = action !== "note" && this.reconcileStockFulfillments(data);
+      if (prepared.event || repaired) this.write(data);
       return action === "note" ? prepared.snapshot : FinishedStock.snapshot({ jobs: data.jobs, events: data.finishedStockEvents || events });
     };
     if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, commit);
@@ -608,11 +619,12 @@ class MockApi {
   async getIntakeSnapshot() {
     const aiImport = await fetch("/api/local/ai-status").then((response) => response.ok ? response.json() : { ready: false }).catch(() => ({ ready: false }));
     const intake = (this.read().intake || []).filter((item) => (item.status || "pending") === "pending");
+    intake.forEach((item) => { if (item.parsed) delete item.parsed._approval; });
     return { intake, aiImport };
   }
 
   async productMetadata(data) {
-    const response = await fetch("/api/local/product-metadata", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({jobs:data.jobs,settings:data.settings,labelRuleRequest:data.labelRuleRequest,existingJob:data.existingJob})});
+    const response = await fetch("/api/local/product-metadata", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({jobs:data.jobs,settings:data.settings,labelRuleRequest:data.labelRuleRequest,existingJob:data.existingJob,intakeLabelJobs:data.intakeLabelJobs})});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "製品マスタを読み込めませんでした。");
     return result;
@@ -697,9 +709,8 @@ class MockApi {
     if (previous?.archived) throw new Error("削除済みの案件は更新できません。");
     if (previous && Number(previous.version || 0) !== Number(payload.version || 0)) throw new Error("別の端末で先に更新されています。画面を更新してください。");
     payload.stockPlannedQuantity = validateFinishedStockPlan(payload, previous, data.finishedStockEvents || []);
-    if (globalThis.FinishedStock?.needsJobValidation(payload, previous) && previous?.shippingStatus !== "shipped" && payload.shippingStatus === "shipped") {
-      const order = FinishedStock.snapshot({ jobs: data.jobs, events: data.finishedStockEvents || [] }).orders?.find((entry) => entry.jobId === previous?.id);
-      FinishedStock.validateShipmentCompletion(order, payload);
+    if (previous && globalThis.FinishedStock?.needsJobValidation(payload, previous) && previous.shippingStatus !== "shipped" && payload.shippingStatus === "shipped") {
+      FinishedStock.validateShipmentCompletion(payload, previous, data.jobs, data.finishedStockEvents || []);
     }
     const polishing = previous?.polishing || { sentQuantity: 0, returnedQuantity: 0, history: [] };
     const nextForPolishing = { ...payload, polishing };
@@ -745,11 +756,22 @@ class MockApi {
       saved.labelPrintedAt = "";
     }
     let labelMetadata;
+    const relatedLabelJobs = [];
     if (typeof fetch === "function") {
-      labelMetadata = await this.productMetadata({ jobs: [saved], settings: data.settings, labelRuleRequest: payload, existingJob: previous });
+      const mayChangeLabels = payload.productLabelRule !== undefined ||
+        (saved.product !== previous?.product && productLabelKeywords(saved.product).length);
+      const related = mayChangeLabels ? data.jobs.filter((job) => job.id !== saved.id && !job.archived && job.shippingStatus !== "shipped" && job.labelPrintStatus === "printed") : [];
+      labelMetadata = await this.productMetadata({ jobs: [saved, ...related], settings: data.settings, labelRuleRequest: payload, existingJob: previous });
       if (labelMetadata.productLabelRules !== undefined) data.settings.productLabelRules = labelMetadata.productLabelRules;
-      if (labelMetadata.labelRuleChanged && previous?.labelPrintStatus === "printed" && saved.labelPrintStatus !== "not_required") {
+      const reprints = new Set(labelMetadata.labelReprints || []);
+      if (reprints.has(saved.id) && previous?.labelPrintStatus === "printed") {
         saved.labelPrintStatus = "reprint"; saved.labelPrintedAt = "";
+      }
+      for (const job of related) {
+        if (!reprints.has(job.id)) continue;
+        const fields = { id: job.id, labelPrintStatus: "reprint", labelPrintedAt: "", updatedAt: now, version: Number(job.version) + 1 };
+        Object.assign(job, fields);
+        relatedLabelJobs.push(fields);
       }
     }
     delete saved.productLabelRule;
@@ -764,7 +786,7 @@ class MockApi {
     if (index >= 0) data.jobs[index] = saved;
     else data.jobs.unshift(saved);
     this.write(data);
-    return labelMetadata ? {...saved,productMaster:labelMetadata.jobs[0].productMaster,...(labelMetadata.productLabelRules !== undefined ? {productLabelRules:labelMetadata.productLabelRules} : {})} : saved;
+    return labelMetadata ? {...saved,productMaster:labelMetadata.jobs[0].productMaster,...(labelMetadata.productLabelRules !== undefined ? {productLabelRules:labelMetadata.productLabelRules,relatedLabelJobs} : {})} : saved;
   }
 
   async saveJobProcess(payload) {
@@ -820,13 +842,31 @@ class MockApi {
       else if (payload.action === "return") polishing.returnedQuantity += item.quantity;
       else if (payload.action === "undo-return") polishing.returnedQuantity -= item.quantity;
       else polishing.sentQuantity -= item.quantity;
-      polishing.history.push({ requestId: payload.requestId, action: payload.action, quantity: item.quantity, at: movementAt || now,
+      const version = Number(job.version || 0) + 1;
+      polishing.history.push({ requestId: payload.requestId, action: payload.action, quantity: item.quantity, at: movementAt || now, resultVersion: version,
         ...(movementAt ? {requestedDate:payload.date,recordedAt:now} : {}), ...(payload.action === "undo-return" ? {returnRequestId:item.returnRequestId} : {}) });
-      if (movementAt) validatePolishingDates(polishing.history);
-      return { ...jobAfterPolishingMovement(job, polishing, payload.action), version: Number(job.version || 0) + 1, updatedAt: now };
+      if (movementAt) validatePolishingDates(polishing);
+      return { ...jobAfterPolishingMovement(job, polishing, payload.action), version, updatedAt: now };
     });
-    data.jobs = data.jobs.map((job) => updates.find((update) => update.id === job.id) || job);
-    this.write(data);
+    const action = `job.polishing.${payload.action}`;
+    const logs = data.logs || [];
+    const loggedIds = new Set(logs.filter((row) => row.action === action && row.entityType === "job" && row.detail?.requestId === payload.requestId).map((row) => row.entityId));
+    const newLogs = updates.flatMap((job, index) => {
+      if (loggedIds.has(job.id)) return [];
+      const event = job.polishing.history.find((entry) => entry.requestId === payload.requestId);
+      const detail = {
+        requestId: event.requestId, quantity: event.quantity, version: event.resultVersion ?? (payload.items[index].version + 1),
+        ...(event.requestedDate ? { date: event.requestedDate } : {}),
+        ...(event.returnRequestId ? { returnRequestId: event.returnRequestId } : {}),
+      };
+      return [{ action, entityType: "job", entityId: job.id, timestamp: now, detail }];
+    });
+    const updatedById = new Map(updates.map((job) => [job.id, job]));
+    if (newLogs.length || data.jobs.some((job) => updatedById.has(job.id) && updatedById.get(job.id) !== job)) {
+      data.jobs = data.jobs.map((job) => updatedById.get(job.id) || job);
+      data.logs = logs.concat(newLogs);
+      this.write(data);
+    }
     return typeof fetch === "function" ? this.productMetadata({jobs:updates,settings:data.settings}) : { jobs: updates };
   }
 
@@ -841,6 +881,7 @@ class MockApi {
     const priorEvent = polishing.history.find((entry) => entry.dateEdits?.some((edit) => edit.requestId === payload.requestId));
     const prior = priorEvent?.dateEdits.find((edit) => edit.requestId === payload.requestId);
     if (prior && (priorEvent.requestId !== payload.eventRequestId || prior.date !== payload.date)) throw new Error("同じリクエストIDが異なる研磨日付の更新に使われています。");
+    let edit = prior;
     if (!prior) {
       if (job.archived) throw new Error("削除済みの案件は研磨日付を更新できません。");
       if (Number(job.version) !== payload.version) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
@@ -848,11 +889,18 @@ class MockApi {
       const previousAt = target.at, now = new Date().toISOString();
       target.recordedAt ||= previousAt;
       target.at = at;
-      validatePolishingDates(polishing.history);
-      target.dateEdits = [...(target.dateEdits || []), {requestId:payload.requestId,date:payload.date,previousAt,at:now}];
-      Object.assign(job, {polishing,version:Number(job.version) + 1,updatedAt:now});
-      this.write(data);
+      validatePolishingDates(polishing);
+      edit = { requestId: payload.requestId, date: payload.date, previousAt, at: now, resultVersion: Number(job.version) + 1 };
+      target.dateEdits = [...(target.dateEdits || []), edit];
+      Object.assign(job, { polishing, version: edit.resultVersion, updatedAt: now });
     }
+    const action = "job.polishing.date";
+    const logs = data.logs ||= [];
+    const logged = logs.some((row) => row.action === action && row.entityType === "job" && row.entityId === job.id && row.detail?.requestId === edit.requestId);
+    if (!logged) logs.push({ action, entityType: "job", entityId: job.id, timestamp: new Date().toISOString(), detail: {
+      requestId: edit.requestId, eventRequestId: payload.eventRequestId, date: edit.date, previousAt: edit.previousAt, version: edit.resultVersion ?? (payload.version + 1),
+    } });
+    if (!prior || !logged) this.write(data);
     return typeof fetch === "function" ? this.productMetadata({jobs:[job],settings:data.settings}) : {jobs:[job]};
   }
 
@@ -874,19 +922,25 @@ class MockApi {
 
   async setJobArchived(payload) {
     await delay(180);
-    const data = this.read();
-    const job = data.jobs.find((entry) => entry.id === payload.id);
-    if (!job) throw new Error("案件が見つかりません。画面を更新してください。");
-    if (Number(job.version || 0) !== Number(payload.version || 0)) {
-      throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
-    }
-    Object.assign(job, {
-      archived: payload.archived === true,
-      updatedAt: new Date().toISOString(),
-      version: Number(job.version || 0) + 1,
-    });
-    this.write(data);
-    return { ...job };
+    const commit = () => {
+      if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
+      const data = this.read();
+      const job = data.jobs.find((entry) => entry.id === payload.id);
+      if (!job) throw new Error("案件が見つかりません。画面を更新してください。");
+      if (Number(job.version || 0) !== Number(payload.version || 0)) {
+        throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
+      }
+      const archived = payload.archived === true;
+      if (archived && polishingCounts(job).outstanding > 0) throw new Error("研磨に出した分が未返却のため削除できません。");
+      const saved = { ...job, archived, updatedAt: new Date().toISOString(), version: Number(job.version || 0) + 1 };
+      const reversal = job.archived && !archived && globalThis.FinishedStock?.fulfillmentReversals([saved], data.finishedStockEvents || [])[job.id];
+      Object.assign(job, reversal ? FinishedStock.reopenFulfilledJob(saved) : saved);
+      if (reversal) delete job.customerShipmentQuantity;
+      this.write(data);
+      return { ...job };
+    };
+    if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, commit);
+    return commit();
   }
 
   async createIntakeFromImage(payload) {
@@ -978,7 +1032,7 @@ class MockApi {
   async approveIntake(payload) {
     const result = await this.approveIntakes({ items: [payload] });
     if (result.errors.length) {
-      if (["INTAKE_DUPLICATE", "INTAKE_CHANGED"].includes(result.errors[0].code)) return result.errors[0];
+      if (["INTAKE_DUPLICATE", "INTAKE_CHANGED", "INTAKE_APPROVAL_CONFLICT"].includes(result.errors[0].code)) return result.errors[0];
       throw new Error(result.errors[0].message);
     }
     const job = result.items[0].job;
@@ -988,40 +1042,83 @@ class MockApi {
 
   async approveIntakes(payload) {
     await delay(220);
-    if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, () => this.approveIntakesUnlocked(payload));
-    return this.approveIntakesUnlocked(payload);
+    const commit = async () => {
+      const result = this.approveIntakesUnlocked(payload);
+      if (result.items.some(({ job }) => productLabelKeywords(job.product).length) && typeof fetch === "function") {
+        await this.finishIntakeLabelRules(result.items);
+      }
+      return result;
+    };
+    if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, commit);
+    return commit();
+  }
+
+  async finishIntakeLabelRules(items) {
+    const before = this.read();
+    const pending = new Set(before.intake.filter((item) => item.parsed?._approval?.labelsDone === false).map((item) => item.id));
+    const approved = items.filter(({ intakeId }) => pending.has(intakeId));
+    if (!approved.length) return;
+    const intakeLabelJobs = approved.map(({ job }) => job).filter((job) => job.version === 1);
+    const jobs = before.jobs.filter((job) => !job.archived && job.shippingStatus !== "shipped" && job.labelPrintStatus === "printed");
+    const metadata = intakeLabelJobs.length ? await this.productMetadata({ jobs, settings: before.settings, intakeLabelJobs }) : {};
+    if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
+    const data = this.read();
+    if (before.settings.productLabelRules !== data.settings.productLabelRules) throw new Error("材料表示が更新されています。再試行してください。");
+    if (metadata.productLabelRules !== undefined) data.settings.productLabelRules = metadata.productLabelRules;
+    const reprints = new Set(metadata.labelReprints || []);
+    const now = new Date().toISOString();
+    data.jobs.forEach((job) => {
+      if (reprints.has(job.id) && !job.archived && job.shippingStatus !== "shipped" && job.labelPrintStatus === "printed") {
+        Object.assign(job, { labelPrintStatus: "reprint", labelPrintedAt: "", updatedAt: now, version: Number(job.version) + 1 });
+      }
+    });
+    const completed = new Set(approved.map(({ intakeId }) => intakeId));
+    data.intake.forEach((item) => { if (completed.has(item.id)) item.parsed._approval.labelsDone = true; });
+    this.write(data);
   }
 
   approveIntakesUnlocked(payload) {
+    if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
     const data = this.read();
     const requests = payload?.items;
     if (!Array.isArray(requests) || !requests.length || requests.length > 100) throw new Error("1〜100件を選択してください。");
     const errors = [];
     const seen = new Set();
-    const prepared = requests.map(({ intakeId, order: inputOrder, duplicateDecision, learnProduct, learnNote, candidateRevision }) => {
+    const prepared = requests.map((request) => {
+      const { intakeId, order: inputOrder, duplicateDecision, candidateRevision } = request || {};
       const candidate = data.intake.find((item) => item.id === intakeId);
       const sibling = candidate?.sourceRef && data.intake.some((item) => item.id !== intakeId && item.sourceRef === candidate.sourceRef && item.sourceType === candidate.sourceType);
       const legacy = candidate?.sourceRef && data.jobs.find((job) => job.sourceType === candidate.sourceType && job.sourceRef === candidate.sourceRef);
       const existing = data.jobs.find((job) => job.sourceType === "intake" && job.sourceRef === intakeId) || (!sibling && legacy);
-      const external = IntakeDuplicates.identity(candidate?.parsed || {});
-      const order = { ...(inputOrder || {}), externalOrderNo: external.externalOrderNo || inputOrder?.externalOrderNo || "", externalLineNo: external.externalLineNo || inputOrder?.externalLineNo || "" };
+      const order = IntakeDuplicates.approvalOrder(inputOrder, candidate?.parsed);
+      const choices = IntakeDuplicates.approvalChoices(request || {});
+      const receipt = candidate?.parsed?._approval;
       let message = seen.has(intakeId) ? "同じ候補が重複しています。" : "";
       seen.add(intakeId);
-      if (!candidate || !["pending", "approved"].includes(candidate.status)) message ||= "この候補は処理済みか、見つかりません。";
+      if (!candidate || !["pending", "approved"].includes(candidate.status || "pending")) message ||= "この候補は処理済みか、見つかりません。";
       if (candidate?.status === "approved" && !existing) message ||= "反映済みの案件が見つかりません。";
       if (!existing && sibling && legacy) message ||= "対応する案件を特定できません。";
-      if (!message && candidate?.status === "pending" && candidateRevision !== undefined &&
+      if (!message && !existing && (candidate.status || "pending") === "pending" && candidateRevision !== undefined &&
           candidateRevision !== IntakeDuplicates.reviewRevision(candidate)) {
         errors.push({ intakeId, code: "INTAKE_CHANGED", message: INTAKE_CHANGED_MESSAGE });
         return null;
       }
-      if (!existing) message ||= bulkOrderError(order || {});
+      if (!message) message = typeof order.quantity === "boolean" ? "数量を原本と確認し、1以上の整数で入力してください。" : bulkOrderError(order);
+      const signature = IntakeDuplicates.approvalSignature(order, choices);
+      const normalized = { ...order, ...inferOrderMetadata(order.product, order) };
+      const legacyContent = existing && JSON.stringify(IntakeDuplicates.approvalContent(existing));
+      const legacyMatch = legacyContent && [order, normalized].some((entry) =>
+        JSON.stringify(IntakeDuplicates.approvalContent(entry)) === legacyContent);
+      if (existing && (message || (receipt ? receipt.signature !== signature : !legacyMatch))) {
+        errors.push({ intakeId, code: "INTAKE_APPROVAL_CONFLICT", message: IntakeDuplicates.approvalConflictMessage });
+        return null;
+      }
       if (!existing && !message) {
         try { order.stockPlannedQuantity = validateFinishedStockPlan(order, null, data.finishedStockEvents || []); }
         catch (error) { message = error.message; }
       }
       if (message) errors.push({ intakeId, message });
-      return { intakeId, candidate, existing, order, duplicateDecision, learnProduct: learnProduct === true, learnNote: learnNote === true };
+      return { intakeId, candidate, existing, order: normalized, duplicateDecision, choices, signature };
     });
     if (errors.length) return { items: [], errors };
     const batchItems = prepared.filter((entry) => !entry.existing).map(({ intakeId, order }) => ({ intakeId, order }));
@@ -1035,7 +1132,10 @@ class MockApi {
     const now = new Date().toISOString();
     const rulesRaw = data.settings.intakeLearningRules;
     let learningRules = globalThis.IntakeLearning?.sanitizeRules(rulesRaw === undefined ? [] : typeof rulesRaw === "string" ? JSON.parse(rulesRaw) : rulesRaw) || [];
-    const items = prepared.map(({ intakeId, candidate, existing, order, duplicate, learnProduct, learnNote }) => {
+    let changed = false;
+    const items = prepared.map(({ intakeId, candidate, existing, order, duplicate, choices, signature }) => {
+      if (candidate.status === "approved") return { intakeId, job: existing };
+      changed = true;
       const job = existing || {
         ...Object.fromEntries(BULK_INTAKE_FIELDS.map(([key]) => [key, order[key] ?? ""])),
         externalOrderNo: order.externalOrderNo, externalLineNo: order.externalLineNo,
@@ -1048,51 +1148,75 @@ class MockApi {
         if (globalThis.MaterialInventory) job.materials = MaterialInventory.transitionJob(null, job, { at: now, actor: state.access.email || "owner@example.com", eventId: `intake:${intakeId}`, exclusions: MaterialInventory.exclusions(data.materialExclusionRecords || []) });
         data.jobs.unshift(job);
       }
-      if (candidate.status !== "approved") {
-        data.logs ||= [];
-        data.logs.push({ action: "intake.approve", entityId: intakeId, timestamp: now, detail: { jobId: job.id } });
-        if (!existing && duplicate.matches.length) data.logs.push({ action: "intake.add_separate", entityId: intakeId, timestamp: now, detail: { jobId: job.id, decision: "add_separate", matches: duplicate.matches, duplicateSignature: duplicate.duplicateSignature } });
-      }
+      data.logs ||= [];
+      const requestId = `intake-materials:${intakeId}`;
+      data.logs.push({ action: "intake.approve", entityId: intakeId, timestamp: now, detail: { jobId: job.id, requestId } });
+      if (!existing && duplicate.matches.length) data.logs.push({ action: "intake.add_separate", entityId: intakeId, timestamp: now, detail: { jobId: job.id, decision: "add_separate", matches: duplicate.matches, duplicateSignature: duplicate.duplicateSignature, requestId } });
       let learningNotice = "";
-      if (candidate.status !== "approved" && learnProduct && globalThis.IntakeLearning?.remember) {
-        const learned = globalThis.IntakeLearning.remember({ rules: learningRules, parsed: candidate.parsed || {}, order: job, intakeId, includeNote: learnNote, updatedAt: now });
+      if (!existing && choices.learnProduct && globalThis.IntakeLearning?.remember) {
+        const learned = globalThis.IntakeLearning.remember({ rules: learningRules, parsed: candidate.parsed || {}, order: job, intakeId, includeNote: choices.learnNote, editedFields: choices.editedFields, updatedAt: now });
         learningRules = learned.rules || learningRules;
-        if (learned.changed) learningNotice = learned.message || "製品共通の補完内容を覚えました。";
+        learningNotice = learned.message || "";
       }
+      candidate.parsed ||= {};
+      candidate.parsed._approval = { signature, audited: true, labelsDone: Boolean(existing || !productLabelKeywords(job.product).length) };
       candidate.status = "approved";
       return { intakeId, job, ...(learningNotice ? { learningNotice } : {}) };
     });
-    if (globalThis.IntakeLearning?.sanitizeRules) data.settings.intakeLearningRules = JSON.stringify(learningRules);
-    this.write(data);
+    if (changed) {
+      if (globalThis.IntakeLearning?.sanitizeRules) data.settings.intakeLearningRules = JSON.stringify(learningRules);
+      this.write(data);
+    }
     return { items, errors: [] };
   }
 
   async markLabelsPrinted(payload) {
     await delay(180);
+    const commit = () => this.markLabelsPrintedUnlocked(payload);
+    return globalThis.navigator?.locks ? navigator.locks.request(`${this.storageKey}:intake-approval`, commit) : commit();
+  }
+
+  async markLabelsPrintedUnlocked(payload) {
     if (!canEdit() || state.accessRevoked) throw new Error("印刷済み登録には編集権限が必要です。");
-    const data = this.read();
+    const before = this.read();
     const now = new Date().toISOString();
     const requested = Array.isArray(payload?.jobs) ? payload.jobs.slice(0, LABEL_PRINT_LIMIT) : [];
     if (!requested.length) throw new Error("印刷済みにする案件がありません。");
     const { requestId } = payload;
-    const identity = JSON.stringify(requested.map((item) => [item.id, Number(item.version || 0)]));
+    const identity = JSON.stringify(requested.map((item) => [item.id, Number(item.version || 0), item.content || ""]));
     if (new Set(requested.map((item) => item.id)).size !== requested.length) throw new Error("印刷対象の案件を確認してください。");
-    const updated = requested.map((item) => {
+    const targets = (data) => requested.map((item) => {
       const job = data.jobs.find((entry) => entry.id === item.id);
       if (!job) throw new Error("印刷対象の案件が見つかりません。画面を更新してください。");
+      return job;
+    });
+    const snapshot = targets(before);
+    const decorated = typeof fetch === "function" ? (await this.productMetadata({ ...before, jobs: snapshot })).jobs : snapshot;
+    if (!canEdit() || state.accessRevoked) throw new Error("印刷済み登録には編集権限が必要です。");
+    // Other demo operations can write while product metadata is loading.
+    const data = this.read();
+    const jobs = targets(data);
+    const changedContent = "印刷対象のラベル内容が変更されています。画面を更新して新しいラベルを印刷してください。";
+    if (before.settings.productLabelRules !== data.settings.productLabelRules) throw new Error(changedContent);
+    let changed = false;
+    const updated = requested.map((item, index) => {
+      const job = jobs[index];
       const receipts = requestId ? JSON.parse(job._processSaveJsonRaw || "{}") : null;
       const prior = requestId && receipts.labelPrint?.requestId === requestId;
       if (prior && receipts.labelPrint.identity !== identity) throw new Error("同じリクエストIDで異なる印刷対象を登録できません。");
       const version = Number(item.version || 0);
-      if (Number(job.version || 0) !== (prior ? version + 1 : version) || (prior && job.labelPrintStatus !== "printed")) {
+      if (job.archived || Number(job.version || 0) !== (prior ? version + 1 : version) || (prior && job.labelPrintStatus !== "printed")) {
         throw new Error("印刷対象が別の端末で更新されています。画面を更新してラベル内容を確認してください。");
       }
-      if (prior) return { ...job };
-      Object.assign(job, { labelPrintStatus: "printed", labelPrintedAt: now, updatedAt: now, version: version + 1 });
-      if (requestId) job._processSaveJsonRaw = JSON.stringify({ ...receipts, labelPrint: { requestId, identity } });
-      return { ...job };
+      if (item.content !== productLabelSignature(decorated[index])) throw new Error(changedContent);
+      if (!prior) {
+        changed = true;
+        Object.assign(job, { labelPrintStatus: "printed", labelPrintedAt: now, updatedAt: now, version: version + 1 });
+        if (requestId) job._processSaveJsonRaw = JSON.stringify({ ...receipts, labelPrint: { requestId, identity } });
+      }
+      return { ...decorated[index], ...job, productMaster: decorated[index].productMaster };
     });
-    this.write(data);
+    if (changed) this.write(data);
     return updated;
   }
 
@@ -1206,7 +1330,7 @@ function getFinishedStockUi() {
           await api.saveJob(payload);
           stockFulfillmentAttempts.delete(id);
         } catch (error) {
-          if (/別の端末|権限|削除済み|見つかりません/.test(String(error.message))) stockFulfillmentAttempts.delete(id);
+          if (error.code === "FINISHED_STOCK_INVALID" || /別の端末|権限|削除済み|見つかりません|在庫出荷履歴/.test(String(error.message))) stockFulfillmentAttempts.delete(id);
           throw error;
         } finally { await refreshData({ quiet: true }); }
       },
@@ -1766,7 +1890,8 @@ function openLedgerDetails(job) {
   const processAction = canWorkOnJob(job) ? `<button class="button button-primary" type="button" data-work-only data-action="open-process" data-order-id="${id}">工程と担当を編集</button>` : "";
   const recordSend = canEdit() && polishingSendQuantity(job) > 0;
   const sendAction = recordSend ? `<button class="button button-secondary" type="button" data-edit-only data-action="record-polishing-send" data-order-id="${id}" ${jobMutationPending(job.id) || state.polishingRulesSaving.size ? "disabled" : ""}>研磨発送を記録</button>` : "";
-  const actions = processAction || sendAction ? `<div class="dialog-actions">${processAction}${sendAction}</div>` : "";
+  const buttons = processAction + sendAction + polishingHistoryButton(job);
+  const actions = buttons ? `<div class="dialog-actions ledger-detail-actions">${buttons}</div>` : "";
   qs("#ledger-detail-body").innerHTML = `<dl class="ledger-detail-fields">${values.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value ?? "") || "—"}</dd></div>`).join("")}</dl>${actions}`;
   openDialog(qs("#ledger-detail-dialog"));
 }
@@ -2640,16 +2765,16 @@ async function syncSnapshot({ quiet, historyOnly, refreshFinishedStock = true })
     if (state.accessRevoked) return;
     if (quiet && ledgerPinch) return;
     const unchanged = !backgroundOperations.size && writeRevision === mutationRevision;
-    if (unchanged && !pendingJobMutations.size && !state.orderSaving && !pendingProcessSaves.size && processRevision === processSaveRevision
+    const appliedJobs = unchanged && !pendingJobMutations.size && !state.orderSaving && !pendingProcessSaves.size && processRevision === processSaveRevision
       && !state.labelPrintSaving && printRevision === state.labelPrintSaveRevision
       && !state.distributionSaving.size && distributionRevision === state.distributionSaveRevision
       && !state.polishingSaving.size && polishingRevision === state.polishingSaveRevision
-      && !state.polishingRulesSaving.size && metadataRevision === state.productMetadataRevision) {
+      && !state.polishingRulesSaving.size && metadataRevision === state.productMetadataRevision;
+    if (appliedJobs) {
       state.jobs = snapshot.jobs || [];
       // Compatibility with snapshots that return the legacy, complete payload.
       state.jobHistoryReady = !starting || Array.isArray(snapshot.intake);
       appliedSnapshotRevision += 1;
-      reconcilePolishingRetry();
     }
     if (unchanged && !state.stageAssigneeSettingsSaving && !state.orderSaving && !state.distributionAssigneeSettingsSaving && distributionSettingsRevision === state.distributionSettingsSaveRevision && !state.polishingRatesSaving && !state.polishingRulesSaving.size && metadataRevision === state.productMetadataRevision) state.settings = snapshot.settings || {};
     if (metadataRevision === state.productMetadataRevision) state.productMasterStatus = snapshot.productMasterStatus || null;
@@ -2689,6 +2814,7 @@ async function syncSnapshot({ quiet, historyOnly, refreshFinishedStock = true })
     setStartupState();
     renderAll();
     setConnection("online", state.mode === "demo" ? "ローカル確認用データ" : "スプレッドシートと同期中");
+    if (appliedJobs && canEdit()) await reconcilePolishingRetry();
     if (!starting && !historyOnly && unchanged) {
       if (deferredReads.has("intake") || state.activeView === "intake") void loadDeferredData("intake", { refresh: true });
       if (state.activeView === "settings") void loadDeferredData("accessSettings", { refresh: true });
@@ -2771,7 +2897,7 @@ function closeMutationDialogs() {
   pendingDiscardDialog = null;
   if (qs("#discard-dialog")?.open) qs("#discard-dialog").close();
   castingStockUi?.clear();
-  ["#order-dialog", "#process-dialog", "#polishing-dialog", "#material-dialog", "#import-dialog", "#intake-dialog", "#bulk-intake-dialog", "#customer-rules-dialog", "#intake-learning-dialog"].forEach((selector) => {
+  ["#order-dialog", "#process-dialog", "#polishing-dialog", "#polishing-history-dialog", "#material-dialog", "#import-dialog", "#intake-dialog", "#bulk-intake-dialog", "#customer-rules-dialog", "#intake-learning-dialog"].forEach((selector) => {
     const dialog = qs(selector);
     if (dialog?.open) dialog.close();
   });
@@ -2797,6 +2923,7 @@ function applyAccessVisibility() {
   qsa("[data-view]").forEach((element) => { element.hidden = !canAccessView(element.dataset.view); });
   qsa("[data-view-panel]").forEach((element) => { element.hidden = !canAccessView(element.dataset.viewPanel) || state.activeView !== element.dataset.viewPanel; });
   if (isWorkerUser() && qs("#label-dialog")?.open) closeDialog(qs("#label-dialog"));
+  if (!canAccessView("polishing") && qs("#polishing-history-dialog")?.open) closeDialog(qs("#polishing-history-dialog"));
   if (!editor && qs("#polishing-dialog")?.open) closeDialog(qs("#polishing-dialog"), { force: true });
   if (qs("#process-dialog")?.open && !canWorkOnJob(state.jobs.find((job) => job.id === qs("#process-form").elements.id.value))) {
     closeDialog(qs("#process-dialog"), { force: true });
@@ -3128,11 +3255,12 @@ function polishingDateAt(date) {
   return at.toISOString();
 }
 
-function validatePolishingDates(history) {
+function validatePolishingDates(polishing) {
   const daily = new Map();
-  for (const entry of history) {
+  const movements = polishing.history.filter((entry) => entry.action === "send" || entry.action === "cancel").concat(activePolishingReturns({polishing}));
+  for (const entry of movements) {
     const day = businessDateKey(entry.at);
-    daily.set(day, (daily.get(day) || 0) + (["send", "undo-return"].includes(entry.action) ? entry.quantity : -entry.quantity));
+    daily.set(day, (daily.get(day) || 0) + (entry.action === "send" ? entry.quantity : -entry.quantity));
   }
   let balance = 0;
   for (const [, quantity] of [...daily].sort(([a], [b]) => a.localeCompare(b))) {
@@ -3145,21 +3273,37 @@ function polishingEventDateLabel(entry) {
   return entry.recordedAt ? formatDate(businessDateKey(entry.at), {year:"numeric",month:"numeric",day:"numeric"}) : formatDateTime(entry.at);
 }
 
+function polishingHistoryBusy(id) {
+  return jobMutationPending(id) || state.polishingSaving.size > 0 || state.polishingRulesSaving.size > 0;
+}
+
+function polishingHistoryButton(job, compact = false) {
+  if (!canAccessView("polishing") || job.archived || !job.polishing?.history?.length) return "";
+  const editable = canEdit();
+  const action = editable ? "研磨記録を修正" : "研磨履歴を見る";
+  const label = compact ? (editable ? "修正" : "履歴") : action;
+  return `<button class="button button-secondary${compact ? " polishing-history-button" : ""}" type="button" data-non-worker data-action="open-polishing-history" data-order-id="${escapeHtml(job.id)}" aria-label="${action} ${escapeHtml(productDisplayName(job))}・${escapeHtml(job.serialNo || "連番未設定")}" ${editable && polishingHistoryBusy(job.id) ? "disabled" : ""}>${label}</button>`;
+}
+
 function polishingHistoryMarkup(job, busy = false) {
   const history = job.polishing?.history || [];
   const activeReturns = activePolishingReturns(job);
   const activeIds = new Set(activeReturns.map((event) => event.requestId));
   const lastReturn = activeReturns.at(-1);
   const editable = canEdit() && !job.archived && job.shippingStatus !== "shipped";
-  const disabled = busy || state.polishingSaving.size || state.polishingRulesSaving.size || state.distributionSaving.has(job.id);
+  const disabled = busy || polishingHistoryBusy(job.id);
   const actionLabels = {send:"発送", return:"戻り", cancel:"発送取消", "undo-return":"戻り取消"};
-  const undo = editable && lastReturn ? `<button class="button button-quiet" type="button" data-edit-only data-action="undo-polishing-return" data-order-id="${escapeHtml(job.id)}" aria-label="${escapeHtml(productDisplayName(job))}の直前の戻り${escapeHtml(lastReturn.quantity)}丁を取り消し、研磨状態に戻す" ${disabled ? "disabled" : ""}>研磨状態に戻す</button>` : "";
+  const undo = editable && lastReturn ? `<button class="button button-quiet" type="button" data-edit-only data-action="undo-polishing-return" data-order-id="${escapeHtml(job.id)}" data-event-request-id="${escapeHtml(lastReturn.requestId)}" aria-label="${escapeHtml(productDisplayName(job))}の直前の戻り${escapeHtml(lastReturn.quantity)}丁を取り消し、研磨状態に戻す" ${disabled ? "disabled" : ""}>研磨状態に戻す</button>` : "";
   const cancel = editable && polishingCounts(job).outstanding ? `<button class="button button-quiet" type="button" data-edit-only data-action="cancel-polishing-send" data-order-id="${escapeHtml(job.id)}" ${disabled ? "disabled" : ""}>発送を取り消す</button>` : "";
-  return `<details class="polishing-history"><summary>${history.length}回</summary><ol>${[...history].reverse().map((entry) => {
-    const dateEdit = canEdit() && !job.archived && ["send", "return"].includes(entry.action) ? `<button class="button button-quiet polishing-date-edit" type="button" data-edit-only data-action="edit-polishing-date" data-order-id="${escapeHtml(job.id)}" data-event-request-id="${escapeHtml(entry.requestId)}" aria-label="${escapeHtml(productDisplayName(job))}の${actionLabels[entry.action]}日 ${escapeHtml(polishingEventDateLabel(entry))}を編集" ${disabled ? "disabled" : ""}>日付を編集</button>` : "";
+  return `<ol class="polishing-history-list" role="list" aria-label="発送と戻りの記録">${[...history].reverse().map((entry) => {
+    const date = escapeHtml(polishingEventDateLabel(entry));
+    const action = actionLabels[entry.action] || "更新";
+    const quantity = escapeHtml(entry.quantity);
+    const label = `${action}日を訂正`;
+    const dateEdit = canEdit() && !job.archived && ["send", "return"].includes(entry.action) ? `<button class="button button-secondary" type="button" data-edit-only data-action="edit-polishing-date" data-order-id="${escapeHtml(job.id)}" data-event-request-id="${escapeHtml(entry.requestId)}" aria-label="${label} ${date}・${quantity}丁" ${disabled ? "disabled" : ""}>${label}</button>` : "";
     const edits = entry.dateEdits?.length ? `<small title="${escapeHtml(entry.dateEdits.map((edit) => `${formatDateTime(edit.at)}：${businessDateKey(edit.previousAt)} → ${edit.date}`).join("\n"))}">（日付訂正済み）</small>` : "";
-    return `<li>${escapeHtml(polishingEventDateLabel(entry))} · ${actionLabels[entry.action] || "更新"} ${escapeHtml(entry.quantity)}丁${entry.action === "return" && !activeIds.has(entry.requestId) ? "（取消済み）" : ""}${edits}${dateEdit}</li>`;
-  }).join("")}</ol>${undo || cancel ? `<div class="polishing-history-actions">${undo}${cancel}</div>` : ""}</details>`;
+    return `<li><div class="polishing-history-record"><strong>${action} ${quantity}丁${entry.action === "return" && !activeIds.has(entry.requestId) ? "（取消済み）" : ""}</strong><time datetime="${escapeHtml(entry.at)}">${date}</time>${edits}</div>${dateEdit}</li>`;
+  }).join("")}</ol>${undo || cancel ? `<div class="polishing-history-actions">${undo}${cancel}</div>` : ""}`;
 }
 
 function polishingFinishReady(job) {
@@ -3291,12 +3435,12 @@ function renderPolishingWorkspace() {
     const scrollLeft = scroll?.scrollLeft || 0;
     const selectable = jobs.filter((job) => polishingCounts(job).outstanding > 0);
     const selectedVisible = selectable.filter((job) => state.polishingSelection.has(job.id)).length;
-    workspace.innerHTML = jobs.length ? `<div class="polishing-table-wrap" tabindex="0" role="region" aria-label="研磨管理表"><table class="polishing-table"><caption class="sr-only">研磨中の数量と戻り数量。複数案件を選択して全数の戻りを反映できます。</caption><thead><tr><th scope="col">${canEdit() ? `<input id="polishing-select-all" type="checkbox" aria-label="表示中の研磨中案件をまとめて選択（最大100件）" ${selectable.length && selectedVisible === selectable.length ? "checked" : ""} ${!selectable.length || state.polishingSaving.size ? "disabled" : ""}>` : ""}</th><th scope="col">得意先</th><th scope="col">品名・製品番号・連番</th><th scope="col">研磨区分</th><th scope="col">納期</th><th scope="col">発送日</th><th scope="col">全数</th><th scope="col">研磨屋</th><th scope="col">戻り累計</th><th scope="col">今回反映</th><th scope="col">最終仕上げ</th><th scope="col">履歴</th></tr></thead><tbody>${jobs.map((job) => {
+    workspace.innerHTML = jobs.length ? `<div class="polishing-table-wrap" tabindex="0" role="region" aria-label="研磨管理表"><table class="polishing-table"><caption class="sr-only">研磨中の数量と戻り数量。複数案件を選択して全数の戻りを反映できます。</caption><thead><tr><th scope="col">${canEdit() ? `<input id="polishing-select-all" type="checkbox" aria-label="表示中の研磨中案件をまとめて選択（最大100件）" ${selectable.length && selectedVisible === selectable.length ? "checked" : ""} ${!selectable.length || state.polishingSaving.size ? "disabled" : ""}>` : ""}</th><th scope="col">得意先</th><th scope="col">品名・製品番号・連番</th><th scope="col">研磨区分</th><th scope="col">納期</th><th scope="col">発送日</th><th scope="col">全数</th><th scope="col">研磨屋</th><th scope="col">戻り累計</th><th scope="col">今回反映</th><th scope="col">最終仕上げ</th><th scope="col">研磨記録</th></tr></thead><tbody>${jobs.map((job) => {
       const counts = polishingCounts(job);
       const draft = state.polishingSelection.get(job.id);
       const busy = state.polishingSaving.has(job.id) || pendingProcessSaves.has(job.id);
       const changed = draft && draft.version !== Number(job.version);
-      return `<tr data-polishing-row="${escapeHtml(job.id)}" aria-busy="${busy}"><td>${canEdit() && counts.outstanding ? `<input type="checkbox" data-polishing-select-id="${escapeHtml(job.id)}" aria-label="${escapeHtml(productDisplayName(job))}・${escapeHtml(job.serialNo || job.id)}の戻りを選択" ${draft ? "checked" : ""} ${busy ? "disabled" : ""}>` : ""}</td><td>${escapeHtml(job.customer)}</td><td><strong>${zurepinMarkup(productDisplayName(job))}</strong><small>製品番号 ${escapeHtml(job.productMaster?.productCode || job.productCode || "未登録")}</small><small>${escapeHtml(job.serialNo || "連番未設定")}</small>${job.shippingStatus === "shipped" ? "<small>出荷完了</small>" : ""}</td><td class="polishing-class-cell">${polishingClassControl(job, busy)}</td><td>${escapeHtml(formatDate(job.dueDate))}</td><td class="polishing-date-cell">${polishingSentDateMarkup(job)}</td><td>${orderQuantity(job)}</td><td><strong class="polishing-outstanding">${counts.outstanding}</strong></td><td>${counts.returned}</td><td>${draft ? `<strong>${counts.outstanding}丁</strong>${changed ? '<small class="polishing-error">更新あり・選択し直す</small>' : ""}` : "—"}</td><td>${counts.returned && canEdit() && job.shippingStatus !== "shipped" ? `<button class="button button-quiet polishing-finish-button" type="button" data-action="open-process" data-order-id="${escapeHtml(job.id)}" data-stage-key="finish" ${busy ? "disabled" : ""}>${polishingFinishLabel(job)}</button>` : polishingFinishLabel(job)}</td><td>${polishingHistoryMarkup(job, busy)}</td></tr>`;
+      return `<tr data-polishing-row="${escapeHtml(job.id)}" aria-busy="${busy}"><td>${canEdit() && counts.outstanding ? `<input type="checkbox" data-polishing-select-id="${escapeHtml(job.id)}" aria-label="${escapeHtml(productDisplayName(job))}・${escapeHtml(job.serialNo || job.id)}の戻りを選択" ${draft ? "checked" : ""} ${busy ? "disabled" : ""}>` : ""}</td><td>${escapeHtml(job.customer)}</td><td><strong>${zurepinMarkup(productDisplayName(job))}</strong><small>製品番号 ${escapeHtml(job.productMaster?.productCode || job.productCode || "未登録")}</small><small>${escapeHtml(job.serialNo || "連番未設定")}</small>${job.shippingStatus === "shipped" ? "<small>出荷完了</small>" : ""}</td><td class="polishing-class-cell">${polishingClassControl(job, busy)}</td><td>${escapeHtml(formatDate(job.dueDate))}</td><td class="polishing-date-cell">${polishingSentDateMarkup(job)}</td><td>${orderQuantity(job)}</td><td><strong class="polishing-outstanding">${counts.outstanding}</strong></td><td>${counts.returned}</td><td>${draft ? `<strong>${counts.outstanding}丁</strong>${changed ? '<small class="polishing-error">更新あり・選択し直す</small>' : ""}` : "—"}</td><td>${counts.returned && canEdit() && job.shippingStatus !== "shipped" ? `<button class="button button-quiet polishing-finish-button" type="button" data-action="open-process" data-order-id="${escapeHtml(job.id)}" data-stage-key="finish" ${busy ? "disabled" : ""}>${polishingFinishLabel(job)}</button>` : polishingFinishLabel(job)}</td><td>${polishingHistoryButton(job, true) || "—"}</td></tr>`;
     }).join("")}</tbody></table></div>` : '<div class="empty-state"><h3>対象の製品はありません</h3></div>';
     const selectAll = qs("#polishing-select-all");
     if (selectAll) selectAll.indeterminate = selectedVisible > 0 && selectedVisible < selectable.length;
@@ -3350,6 +3494,26 @@ function showPolishingOrder(id) {
   switchView("polishing");
 }
 
+function openPolishingDialogReplacing(dialog, previous, focusSelector = "") {
+  const returnFocus = previous?.open ? previous._returnFocus : null;
+  if (previous?.open) closeDialog(previous);
+  openDialog(dialog, focusSelector);
+  if (returnFocus) dialog._returnFocus = returnFocus;
+}
+
+function openPolishingHistory(id) {
+  if (!canAccessView("polishing")) return;
+  const job = state.jobs.find((entry) => entry.id === id);
+  if (!job || job.archived || !job.polishing?.history?.length) return;
+  const dialog = qs("#polishing-history-dialog");
+  dialog.dataset.orderId = id;
+  qs("#polishing-history-title").textContent = canEdit() ? "研磨記録を修正" : "研磨履歴";
+  qs("#polishing-history-job").textContent = `${productDisplayName(job)} · ${job.customer} · ${job.serialNo || "連番未設定"}`;
+  qs("#polishing-history-body").innerHTML = polishingHistoryMarkup(job);
+  if (dialog.open) qs("[data-action='close-polishing-history']", dialog)?.focus({ preventScroll: true });
+  else openPolishingDialogReplacing(dialog, qs("#ledger-detail-dialog"));
+}
+
 function openPolishingDialog(id, action = "send", eventRequestId = "") {
   if (!canEdit() || state.polishingRulesSaving.size || !["send", "cancel", "date"].includes(action)) return;
   const job = state.jobs.find((entry) => entry.id === id);
@@ -3393,28 +3557,27 @@ function openPolishingDialog(id, action = "send", eventRequestId = "") {
   form.elements.date.max = todayIso();
   form.elements.date.required = action !== "cancel";
   form.elements.date.disabled = action === "cancel";
-  const detail = qs("#ledger-detail-dialog");
-  const returnFocus = recordingSend && detail.open ? detail._returnFocus : null;
-  if (recordingSend && detail.open) closeDialog(detail);
-  const dialog = qs("#polishing-dialog");
-  openDialog(dialog, action === "cancel" ? "#polishing-submit-button" : '[name="date"]');
-  if (returnFocus) dialog._returnFocus = returnFocus;
+  const previous = qs(recordingSend ? "#ledger-detail-dialog" : "#polishing-history-dialog");
+  openPolishingDialogReplacing(qs("#polishing-dialog"), previous, action === "cancel" ? "#polishing-submit-button" : '[name="date"]');
 }
 
-function reconcilePolishingRetry() {
+function polishingMovementRecorded(job, attempt, item) {
+  return (job?.polishing?.history || []).some((entry) => entry.requestId === attempt.requestId &&
+    entry.action === attempt.action && entry.quantity === item.quantity && (entry.requestedDate || "") === (attempt.date || "") &&
+    (entry.returnRequestId || "") === (item.returnRequestId || ""));
+}
+
+async function reconcilePolishingRetry() {
   const attempts = new Set([...failedPolishingAttempts.values(), state.polishingRetry].filter(Boolean));
   for (const attempt of attempts) {
-    if (!attempt.items.every((item) => state.jobs.find((job) => job.id === item.id)?.polishing?.history?.some((entry) => entry.requestId === attempt.requestId && entry.action === attempt.action && entry.quantity === item.quantity && (entry.requestedDate || "") === (attempt.date || "") && (entry.returnRequestId || "") === (item.returnRequestId || "")))) continue;
-    attempt.confirmed = true;
-    failedPolishingAttempts.delete(attempt.fingerprint);
-    if (state.polishingRetry === attempt) state.polishingRetry = null;
-    attempt.items.forEach((item) => state.polishingSelection.delete(item.id));
-    state.polishingSaveMessage = "保存済みの研磨更新を確認し、反映しました。";
-    if (qs("#polishing-dialog")?.open && qs("#polishing-form").dataset.requestId === attempt.requestId) closeDialog(qs("#polishing-dialog"));
+    if (attempt.confirmed || attempt.retriedAfterSync || state.polishingRulesSaving.size ||
+      !attempt.items.every((item) => !jobMutationPending(item.id) && polishingMovementRecorded(state.jobs.find((job) => job.id === item.id), attempt, item))) continue;
+    attempt.retriedAfterSync = true;
+    await commitPolishingMovement(attempt.action, attempt.items, attempt.date, { fromSync: true });
   }
 }
 
-async function commitPolishingMovement(action, items, date) {
+async function commitPolishingMovement(action, items, date, { fromSync = false } = {}) {
   if (!canEdit() || state.polishingRulesSaving.size || !items.length || items.some((item) => jobMutationPending(item.id))) return false;
   const fingerprint = JSON.stringify({ action, items, date });
   const attempt = failedPolishingAttempts.get(fingerprint) || (state.polishingRetry?.fingerprint === fingerprint ? state.polishingRetry : { fingerprint, action, items, date, requestId: window.crypto.randomUUID(), confirmed: false });
@@ -3426,7 +3589,7 @@ async function commitPolishingMovement(action, items, date) {
   items.forEach((item) => state.polishingSaving.add(item.id));
   state.jobs = state.jobs.map((job) => {
     const item = items.find((entry) => entry.id === job.id);
-    if (!item) return job;
+    if (!item || polishingMovementRecorded(job, attempt, item)) return job;
     previous.set(job.id, job);
     const polishing = structuredClone(job.polishing || { sentQuantity: 0, returnedQuantity: 0, history: [] });
     if (action === "send") polishing.sentQuantity = Number(polishing.sentQuantity || 0) + item.quantity;
@@ -3439,7 +3602,7 @@ async function commitPolishingMovement(action, items, date) {
   });
   state.polishingSaveRevision += 1;
   state.polishingSaveMessage = "研磨の数量を保存しています…";
-  if (qs("#polishing-dialog")?.open) qs("#polishing-form").dataset.requestId = attempt.requestId;
+  if (!fromSync && qs("#polishing-dialog")?.open) qs("#polishing-form").dataset.requestId = attempt.requestId;
   renderAll();
   try {
     const result = await api.savePolishingMovement({ action, items, ...(date !== undefined ? {date} : {}), requestId: attempt.requestId });
@@ -3473,7 +3636,7 @@ async function commitPolishingMovement(action, items, date) {
     state.polishingSaveRevision += 1;
     if (!state.accessRevoked) renderAll();
   }
-  if (!attempt.confirmed) await refreshData({ quiet: true });
+  if (!attempt.confirmed && !fromSync) await refreshData({ quiet: true });
   return attempt.confirmed;
 }
 
@@ -3488,20 +3651,20 @@ async function savePolishingForm(event) {
   if (date !== undefined) {
     try { polishingDateAt(date); } catch (error) { showToast(error.message, {tone:"error"}); return; }
   }
-  const items = [{ id: form.elements.id.value, version: Number(form.elements.version.value), quantity }];
-  if (items.some((item) => jobMutationPending(item.id)) || state.polishingRulesSaving.size) return;
+  const id = form.elements.id.value;
+  const version = Number(form.elements.version.value);
+  if (jobMutationPending(id) || state.polishingRulesSaving.size) return;
   closeDialog(qs("#polishing-dialog"), { force: true });
-  const [{ id, version }] = items;
   if (action === "date") {
     await commitPolishingEventDate({ id, version, eventRequestId: form.elements.eventRequestId.value, date, requestId: window.crypto.randomUUID() });
     return;
   }
-  const saved = await commitPolishingMovement(action, items, date);
+  const saved = await commitPolishingMovement(action, [{ id, version, quantity }], date);
   if (saved && action === "send") {
     showToast(`${formatDate(date)}の研磨発送を${quantity.toLocaleString("ja-JP")}丁で記録しました。`, {
       action: { label: "研磨管理表を開く", run: () => showPolishingOrder(id) },
     });
-  }
+  } else if (saved && state.activeView !== "polishing") showToast(state.polishingSaveMessage);
 }
 
 async function commitPolishingEventDate(payload) {
@@ -3518,6 +3681,7 @@ async function commitPolishingEventDate(payload) {
     state.polishingSelection.delete(payload.id);
     state.polishingSaveMessage = `研磨の日付を${formatDate(payload.date, {year:"numeric",month:"numeric",day:"numeric"})}に変更しました。${result.mirrorWarning || ""}`;
     if (result.mirrorWarning) showToast(result.mirrorWarning, {tone:"error",sticky:true});
+    else if (state.activeView !== "polishing") showToast(state.polishingSaveMessage);
     announce(state.polishingSaveMessage);
   } catch (error) {
     if (state.accessRevoked) return;
@@ -3539,13 +3703,22 @@ async function receiveSelectedPolishing() {
   await commitPolishingMovement("return", items, input.value);
 }
 
-async function undoPolishingReturn(id) {
+async function undoPolishingReturn(id, expectedReturnId = "") {
   if (!canEdit() || state.polishingRulesSaving.size) return false;
   const job = state.jobs.find((entry) => entry.id === id);
   if (!job || job.archived || job.shippingStatus === "shipped" || processSavePending(job)) return false;
   const lastReturn = latestPolishingReturn(job);
+  if (expectedReturnId && lastReturn?.requestId !== expectedReturnId) {
+    openPolishingHistory(id);
+    showToast("直前の戻りが更新されました。対象の記録を確認してください。", { tone: "error" });
+    return false;
+  }
   if (!lastReturn || !Number.isSafeInteger(lastReturn.quantity) || lastReturn.quantity <= 0 || !lastReturn.requestId) return false;
-  return commitPolishingMovement("undo-return", [{id, version:Number(job.version), quantity:lastReturn.quantity, returnRequestId:lastReturn.requestId}]);
+  const dialog = qs("#polishing-history-dialog");
+  if (dialog?.open && dialog.dataset.orderId === id) closeDialog(dialog);
+  const saved = await commitPolishingMovement("undo-return", [{id, version:Number(job.version), quantity:lastReturn.quantity, returnRequestId:lastReturn.requestId}]);
+  if (saved && state.activeView !== "polishing") showToast(state.polishingSaveMessage);
+  return saved;
 }
 
 async function sendPolishingJob(id) {
@@ -3779,16 +3952,22 @@ function fitDistributionToPage() {
   sheet.classList.remove("is-measuring");
 }
 
-async function printDistribution() {
-  if (state.distributionSaving.size) return;
+function prepareDistributionPrint() {
   const jobs = distributionPrintJobs();
-  if (!jobs.length) return;
-  qs("#distribution-print-sheet").innerHTML = distributionPrintMarkup(jobs, state.distributionMonth, state.distributionSort, state.distributionEndMonth || state.distributionMonth);
-  await document.fonts?.ready;
+  qs("#distribution-print-sheet").innerHTML = jobs.length
+    ? distributionPrintMarkup(jobs, state.distributionMonth, state.distributionSort, state.distributionEndMonth || state.distributionMonth) : "";
+  if (!jobs.length) return false;
   fitDistributionToPage();
   state.printMode = "distribution";
   document.body.classList.remove("is-printing-labels");
   document.body.classList.add("is-printing-distribution");
+  return true;
+}
+
+async function printDistribution() {
+  if (state.distributionSaving.size || !distributionPrintJobs().length) return;
+  await document.fonts?.ready;
+  if (!prepareDistributionPrint()) return;
   requestAnimationFrame(() => {
     try {
       window.print();
@@ -3802,6 +3981,15 @@ async function printDistribution() {
 
 function finishDistributionPrint() {
   document.body.classList.remove("is-printing-distribution");
+  if (state.printMode === "distribution") state.printMode = "";
+}
+
+function prepareBrowserPrint() {
+  if (state.printMode === "labels") {
+    document.body.classList.add("is-printing-labels");
+  } else if (state.printMode === "distribution" || state.activeView === "distribution") {
+    if (!prepareDistributionPrint()) finishDistributionPrint();
+  }
 }
 
 function renderHeader() {
@@ -4246,12 +4434,23 @@ function labelTitle(job) {
   return shape && !normalizeProductText(product).includes(shape) ? `${product} ${shape}` : product;
 }
 
+function productLabelSignature(job) {
+  return JSON.stringify([labelTitle(job), normalizeProductText(job.customer), normalizeProductText(job.specLength),
+    normalizeProductText(job.specShape), normalizeProductText(job.bladeWidth), normalizeProductText(job.serialNo),
+    job.quantity === "" || job.quantity == null ? null : Number(job.quantity), normalizeProductText(job.dueDate)]);
+}
+
+function labelPrintItem(job) {
+  return { id: job.id, version: Number(job.version || 0), content: productLabelSignature(job) };
+}
+
 function applyClientProductLabelRules() {
   const rules = parsePolishingSetting(state.settings.productLabelRules);
   state.jobs = state.jobs.map((job) => {
     const master = job.productMaster;
     if (!master?.key || jobMutationPending(job.id)) return job;
-    const rule = rules[master.key];
+    const selected = rules[master.labelKey] || rules[master.key];
+    const rule = selected && !selected.automatic ? selected : null;
     return {...job,productMaster:{...master,labelKeywords:rule ? rule.keywords : master.automaticLabelKeywords || master.labelKeywords || [],labelKeywordSource:rule ? "manual" : master.labelKeywordAutoSource || "master"}};
   });
 }
@@ -4340,7 +4539,7 @@ function renderLabelSelectionState() {
   const labels = selected.map(productLabelMarkup).join("");
   qs("#label-selection-count").textContent = `${count} / ${LABEL_PRINT_LIMIT}枚`;
   qs("#label-preview-list").innerHTML = labels || `<div class="label-preview-empty"><strong>印刷する案件を選んでください</strong><span>選択したラベルをここで確認できます。</span></div>`;
-  qs("#label-print-sheet").innerHTML = labels;
+  if (state.printMode !== "labels") qs("#label-print-sheet").innerHTML = labels;
   if (count && typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
     fitLabelText();
     if (document.fonts?.status === "loading") document.fonts.ready.then(fitLabelText);
@@ -4375,6 +4574,7 @@ function clearLabelPrintConfirmation() {
   state.labelPrintRequestId = "";
   state.labelPrintConfirmationVisible = false;
   document.body.classList.remove("is-printing-labels");
+  if (state.printMode === "labels") state.printMode = "";
   renderLabelSelectionState();
 }
 
@@ -4434,7 +4634,7 @@ function printSelectedLabels() {
     announce("印刷する案件を選んでください");
     return;
   }
-  state.labelPrintPendingConfirmation = canEdit() ? selected.map((job) => ({ id: job.id, version: Number(job.version || 0) })) : [];
+  state.labelPrintPendingConfirmation = canEdit() ? selected.map(labelPrintItem) : [];
   state.labelPrintConfirmationVisible = canEdit();
   renderLabelSelectionState();
   state.printMode = "labels";
@@ -4455,6 +4655,7 @@ function printSelectedLabels() {
 
 function finishLabelPrintPreview() {
   document.body.classList.remove("is-printing-labels");
+  if (state.printMode === "labels") state.printMode = "";
   state.labelPrintConfirmationVisible = canEdit() && state.labelPrintPendingConfirmation.length > 0;
   renderLabelPrintConfirmation();
   if (qs("#label-dialog").open && state.labelPrintConfirmationVisible) {
@@ -4466,7 +4667,7 @@ async function confirmLabelsPrinted(button, { selected = false } = {}) {
   if (!canEdit() || state.labelPrintSaving) return;
   const pending = state.labelPrintPendingConfirmation;
   const jobs = selected && !pending.length
-    ? selectedLabelJobs().map((job) => ({ id: job.id, version: Number(job.version || 0) }))
+    ? selectedLabelJobs().map(labelPrintItem)
     : pending;
   if (!jobs.length) return;
   if (jobs.some((job) => jobMutationPending(job.id))) { showToast("選択した案件の変更を反映中です。完了後に印刷状態を確定してください。"); return; }
@@ -4511,8 +4712,9 @@ async function confirmLabelsPrinted(button, { selected = false } = {}) {
 
 function renderIntake() {
   const container = qs("#intake-list");
-  qs("#intake-bulk-entry").hidden = !state.intake.length;
-  qs("#intake-pending-count").textContent = `確認待ち ${state.intake.length}件`;
+  const retained = retainedIntakeDrafts().length;
+  qs("#intake-bulk-entry").hidden = !state.intake.length && !retained;
+  qs("#intake-pending-count").textContent = `確認待ち ${state.intake.length}件${retained ? ` · 保持した入力 ${retained}件` : ""}`;
   if (!state.intake.length) {
     container.innerHTML = `<div class="panel empty-state">${icon("inbox")}<h3>確認待ちはありません</h3><p>メールや画像を読み込むと、確認待ちとしてここへ追加されます。</p><button class="button button-primary" type="button" data-action="open-import">注文を取り込む</button></div>`;
     return;
@@ -5331,7 +5533,7 @@ function showEditRecovery(form, analysis, apply) {
   qsa("[data-recovery-field]", panel).forEach(select => select.addEventListener("change", () => {
     const item = analysis.conflicts.find(entry => entry.key === select.dataset.recoveryField);
     if (!select.value) { form._unresolvedRecovery.add(item.key); return; }
-    apply(item.key, item[select.value]);
+    apply(item.key, item[select.value], select.value);
     form._unresolvedRecovery.delete(item.key);
   }));
 }
@@ -5419,18 +5621,21 @@ function openOrderDialog(job = null) {
   showEditRecovery(form, null);
   if (draft?.failureKind === "conflict") {
     const mine = Object.fromEntries(Object.keys(form._baseFields).map(key => [key, draft.values[key] ?? ""]));
-    const analysis = rebaseEditFields(draft.baseFields || Object.fromEntries(JSON.parse(draft.baseline)), mine, form._baseFields);
-    const apply = (key, value) => {
-      if (form.elements[key]) form.elements[key].value = value;
+    const base = draft.baseFields || Object.fromEntries(JSON.parse(draft.baseline));
+    const latestAutoFields = orderAutoFilledFields(form);
+    const analysis = rebaseEditFields(base, mine, form._baseFields);
+    const apply = (key, value, source) => {
+      restoreOrderInput(form, key, value, source === "mine" ? draft.autoFields : latestAutoFields);
       if (key === "note") resizeOrderNote(form);
       if (key === "labelKeywords") updateMaterialLabelColor(form.elements.labelKeywords);
       updateFinishedStockOrderSummary(form);
     };
-    Object.entries(analysis.values).forEach(([key, value]) => apply(key, value));
+    const unresolved = new Set(analysis.conflicts.map(({ key }) => key));
+    Object.entries(analysis.values).forEach(([key, value]) => apply(key, value, mine[key] !== base[key] && !unresolved.has(key) ? "mine" : "latest"));
     form._saveAttempt = null;
     showEditRecovery(form, analysis, apply);
   } else if (draft) {
-    Object.entries(draft.values).forEach(([name, value]) => { if (form.elements[name]) form.elements[name].value = value; });
+    Object.entries(draft.values).forEach(([name, value]) => restoreOrderInput(form, name, value, draft.autoFields));
     form.elements.id.value = draft.order.id;
     form._labelRulesBase = structuredClone(draft.labelRulesBase);
     form._labelKeywordsBase = draft.labelKeywordsBase;
@@ -5524,6 +5729,18 @@ function openProcessDialog(job, requestedStageKey = "") {
   focusTarget.scrollIntoView({ block: "nearest" });
 }
 
+function orderAutoFilledFields(form) {
+  return new Set(qsa("[data-auto-filled='true']", form).map((field) => field.name));
+}
+
+function restoreOrderInput(form, name, value, autoFields) {
+  const field = form.elements[name];
+  if (!field) return;
+  field.value = value;
+  if (autoFields?.has(name)) field.dataset.autoFilled = "true";
+  else delete field.dataset.autoFilled;
+}
+
 function applyProcessFieldToJob(job, key, value) {
   if (key === "shippingStatus") job.shippingStatus = value;
   else {
@@ -5564,7 +5781,6 @@ function orderFromForm(form) {
   let productLabelRule;
   if (labelValue !== (form._labelKeywordsBase || "") || productKeywordsChanged) {
     productLabelRule = {mode:labelValue !== (form._labelKeywordsBase || "") ? labelValue ? "manual" : "auto" : "manual",keywords:labelValue !== (form._labelKeywordsBase || "") ? inputKeywords : productKeywords,expectedRules:form._labelRulesBase || {}};
-    values.product = normalizeProductText(values.product).replace(PRODUCT_LABEL_KEYWORD_PATTERN, "").replace(/\s*[・/]\s*$/g, "").replace(/\s+/g, " ").trim();
   }
   return {
     ...values,
@@ -5618,6 +5834,7 @@ async function saveOrder(event) {
   order.requestId = saveAttempt.requestId;
   const draft = { order, previous, values: { id: form.elements.id.value, version: form.elements.version.value, ...orderEditFields(form) },
     baseFields: structuredClone(form._baseFields || {}), editJob: structuredClone(form._editJob || previous || {}),
+    autoFields: orderAutoFilledFields(form),
     saveAttempt,
     labelRulesBase: structuredClone(form._labelRulesBase || {}), labelKeywordsBase: form._labelKeywordsBase,
     productBase: form._productBase, baseline: qs("#order-dialog")._editBaseline };
@@ -5632,12 +5849,19 @@ async function saveOrder(event) {
   try {
     const result = await api.saveJob(order);
     if (state.accessRevoked) return;
-    const {productLabelRules, ...saved} = result;
+    const {productLabelRules, relatedLabelJobs, ...saved} = result;
     if (productLabelRules !== undefined) state.settings.productLabelRules = productLabelRules;
     const index = state.jobs.findIndex((job) => job.id === saved.id);
     if (index >= 0) {
       if (Number(saved.version) >= Number(state.jobs[index].version)) state.jobs[index] = saved;
     } else state.jobs.unshift(saved);
+    if (relatedLabelJobs?.length) {
+      const updates = new Map(relatedLabelJobs.map((job) => [job.id, job]));
+      state.jobs = state.jobs.map((job) => {
+        const update = updates.get(job.id);
+        return update && Number(job.version) < update.version && !jobMutationPending(job.id) ? {...job, ...update} : job;
+      });
+    }
     if (productLabelRules !== undefined) applyClientProductLabelRules();
     state.lastSync = new Date().toISOString();
     renderAll();
@@ -6097,6 +6321,10 @@ let pendingCustomerCorrection = null;
 let intakeLearningBusy = false;
 
 function acceptPendingIntake(items) {
+  if (qs("#intake-dialog")?.open) {
+    const draft = intakeDrafts.get(qs("#intake-form").elements.intakeId.value);
+    if (draft) draft.retain = true;
+  }
   state.intake = items.filter((item) => item.status === "pending");
   // An open review keeps the rows and revisions the operator actually saw.
   if (qs("#bulk-intake-dialog")?.open) return;
@@ -6105,9 +6333,14 @@ function acceptPendingIntake(items) {
 
 function pruneIntakeDrafts() {
   const pendingIds = new Set(state.intake.map((item) => item.id));
-  for (const id of intakeDrafts.keys()) {
-    if (!pendingIds.has(id)) intakeDrafts.delete(id);
+  for (const [id, draft] of intakeDrafts) {
+    if (!pendingIds.has(id) && !draft.retain) intakeDrafts.delete(id);
   }
+}
+
+function retainedIntakeDrafts() {
+  const pending = new Set(state.intake.map(({ id }) => id));
+  return [...intakeDrafts].filter(([id, draft]) => draft.retain && !pending.has(id));
 }
 
 function intakeLearningFeedback(item) {
@@ -6294,7 +6527,11 @@ async function applyCustomerCommand() {
     } else customerRules = current;
     ids.forEach((id) => {
       const draft = intakeDrafts.get(id);
-      if (draft) { draft.order.customer = customer; draft.error = ""; }
+      if (!draft || draft.order.customer === customer) return;
+      editBulkIntakeField(draft, "customer", customer);
+      draft.error = "";
+      draft.duplicate = null;
+      draft.duplicateDecision = null;
     });
     pendingCustomerCorrection = null;
     qs("#customer-command-preview").hidden = true;
@@ -6395,6 +6632,10 @@ function intakeDraftFor(item) {
 }
 
 function editBulkIntakeField(draft, key, value) {
+  if (draft.order[key] !== value) {
+    draft.retain = true;
+    delete draft.approvalAttempt;
+  }
   draft.order[key] = value;
   if (key === "product") {
     const inferred = inferOrderMetadata(value);
@@ -6402,6 +6643,26 @@ function editBulkIntakeField(draft, key, value) {
   } else {
     draft.autoFields.delete(key);
   }
+}
+
+function intakeEditedLearningFields(draft, order) {
+  const parsed = draft.item.parsed || {};
+  const original = { ...parsed, ...inferOrderMetadata(parsed.product, parsed) };
+  return Object.keys(INTAKE_LEARNING_FIELD_LABELS).filter((field) =>
+    !draft.autoFields.has(field) && String(order[field] ?? "").trim() !== String(original[field] ?? "").trim());
+}
+
+function intakeApprovalRequest(draft, payload) {
+  if (!draft) return payload;
+  draft.retain = true;
+  const previous = draft.approvalAttempt;
+  const content = (order) => JSON.stringify(IntakeDuplicates.approvalContent(IntakeDuplicates.approvalOrder(order, draft.item?.parsed)));
+  const unchanged = previous && previous.candidateRevision === payload.candidateRevision && content(previous.order) === content(payload.order);
+  const attempt = unchanged ? previous : payload;
+  draft.approvalAttempt = attempt;
+  draft.learnProduct = attempt.learnProduct;
+  draft.learnNote = attempt.learnNote;
+  return attempt;
 }
 
 function openBulkIntake() {
@@ -6421,6 +6682,7 @@ function openBulkIntake() {
     if (previous && previous !== draft) draft.notice = "元シートの最新内容を表示しました。内容を確認してください。";
     return [item.id, draft];
   });
+  orderedDrafts.push(...retainedIntakeDrafts());
   intakeDrafts.clear();
   orderedDrafts.forEach(([id, draft]) => intakeDrafts.set(id, draft));
   qs("#bulk-intake-result").textContent = "";
@@ -6515,6 +6777,7 @@ function renderBulkIntake() {
       <div class="bulk-row-heading"><label class="bulk-check"><input type="checkbox" data-bulk-select ${draft.selected ? "checked" : ""}><strong>品目${index + 1}</strong></label><span>${escapeHtml(draft.item.subject || draft.item.sourceRef || "注文情報")}</span><button class="button button-danger" type="button" data-action="delete-intake-row" aria-label="品目${index + 1}を削除">削除</button></div>
       ${draft.stale ? `<div class="bulk-row-bottom"><p class="bulk-row-error" id="bulk-error-${index}" role="status">${escapeHtml(draft.error)}</p><div><button class="button button-secondary" type="button" data-action="review-latest-intake" aria-label="品目${index + 1}の最新の内容を確認" aria-describedby="bulk-error-${index}">最新の内容を確認</button></div></div>` : ""}
       ${draft.notice ? `<p role="status">${escapeHtml(draft.notice)}</p>` : ""}
+      ${draft.approvalAttempt ? `<p role="status">再試行では前回の設定を使います。製品補完 ${draft.learnProduct ? "あり" : "なし"}・共通の備考 ${draft.learnNote ? "共有する" : "共有しない"}</p>` : ""}
       <div class="bulk-fields">${fields}</div>
       <p data-bulk-stock-summary>${escapeHtml(finishedStockQuantitySummary(draft.order.quantity, draft.order.stockPlannedQuantity, draft.order.customer))}</p>
       ${intakeLearningFeedback(draft.item)}
@@ -6527,12 +6790,13 @@ function renderBulkIntake() {
 
 function updateBulkIntakeSelection() {
   const locked = bulkIntakeBusy || Boolean(pendingIntakeDeletion?.bulk) || Boolean(pendingCustomerCorrection);
-  const selectedDrafts = [...intakeDrafts.values()].filter((draft) => draft.selected);
+  const selectable = [...intakeDrafts.values()].filter((draft) => !draft.approvalConflict);
+  const selectedDrafts = selectable.filter((draft) => draft.selected);
   const selected = selectedDrafts.length;
   const all = qs("#bulk-intake-all");
-  all.disabled = locked || !intakeDrafts.size;
-  all.checked = selected > 0 && selected === intakeDrafts.size;
-  all.indeterminate = selected > 0 && selected < intakeDrafts.size;
+  all.disabled = locked || !selectable.length;
+  all.checked = selected > 0 && selected === selectable.length;
+  all.indeterminate = selected > 0 && selected < selectable.length;
   qs("#bulk-intake-count").textContent = `${intakeDrafts.size}件中 ${selected}件を選択`;
   const submit = qs("#bulk-intake-submit");
   submit.textContent = bulkIntakeBusy && !intakeDeleteBusy && !pendingCustomerCorrection ? "反映中…" : `${selected}件を案件へ反映`;
@@ -6545,7 +6809,7 @@ function updateBulkIntakeSelection() {
     const draft = intakeDrafts.get(row.dataset.bulkId);
     row.dataset.selected = String(draft.selected);
     qsa("[data-bulk-field]", row).forEach((input) => { input.disabled = locked || !draft.selected || Boolean(draft.stale); });
-    qsa("button, [data-bulk-select]", row).forEach((input) => { input.disabled = locked || input.dataset.state === "loading"; });
+    qsa("button, [data-bulk-select]", row).forEach((input) => { input.disabled = locked || input.dataset.state === "loading" || Boolean(draft.approvalConflict); });
   });
   qs("#bulk-intake-learn-product").disabled = locked;
   qs("#bulk-intake-learn-note").disabled = locked || !qs("#bulk-intake-learn-product").checked;
@@ -6556,12 +6820,12 @@ async function approveBulkIntake(event) {
   event.preventDefault();
   if (!canEdit()) return;
   if (bulkIntakeBusy || pendingIntakeDeletion || pendingCustomerCorrection) return;
-  const selected = [...intakeDrafts].filter(([, draft]) => draft.selected);
+  const selected = [...intakeDrafts].filter(([, draft]) => draft.selected && !draft.approvalConflict);
   if (!selected.length || selected.length > 100 || selected.some(([, draft]) => draft.stale)) return;
   let firstInvalid = null;
   qsa("[data-bulk-id]").forEach((row) => {
     const draft = intakeDrafts.get(row.dataset.bulkId);
-    if (draft.stale) return;
+    if (draft.stale || draft.approvalConflict) return;
     draft.error = draft.selected ? bulkOrderError(draft.order) : "";
     const error = qs(".bulk-row-error", row);
     error.textContent = draft.error;
@@ -6589,10 +6853,10 @@ async function approveBulkIntake(event) {
   try {
     const learnProduct = qs("#bulk-intake-learn-product").checked;
     const learnNote = learnProduct && qs("#bulk-intake-learn-note").checked;
-    const response = await api.approveIntakes({ items: selected.map(([intakeId, draft]) => ({
+    const response = await api.approveIntakes({ items: selected.map(([intakeId, draft]) => intakeApprovalRequest(draft, {
       intakeId, candidateRevision: draft.revision,
       order: { ...draft.order, quantity: Number(draft.order.quantity), stockPlannedQuantity: Number(draft.order.stockPlannedQuantity || 0) },
-      duplicateDecision: draft.duplicateDecision, learnProduct, learnNote,
+      duplicateDecision: draft.duplicateDecision, learnProduct, learnNote, editedFields: intakeEditedLearningFields(draft, draft.order),
     })) });
     if (!canEdit() || state.accessRevoked) return;
     if (!Array.isArray(response?.items) || !Array.isArray(response?.errors)) throw new Error("保存結果を確認できません。再試行して結果を確認してください。");
@@ -6611,7 +6875,16 @@ async function approveBulkIntake(event) {
       const draft = intakeDrafts.get(error.intakeId);
       if (!draft) return;
       draft.error = error.message;
-      if (error.code === "INTAKE_DUPLICATE") { draft.duplicate = error; draft.duplicateDecision = null; }
+      if (error.code === "INTAKE_DUPLICATE") {
+        draft.duplicate = error;
+        draft.duplicateDecision = null;
+        delete draft.approvalAttempt;
+      }
+      if (error.code === "INTAKE_APPROVAL_CONFLICT") {
+        draft.approvalConflict = true;
+        draft.selected = false;
+        delete draft.approvalAttempt;
+      }
       if (error.code === "INTAKE_CHANGED") {
         markIntakeDraftStale(draft);
         staleIds.add(error.intakeId);
@@ -6652,6 +6925,7 @@ function markIntakeDraftStale(draft) {
   draft.notice = "";
   draft.duplicate = null;
   draft.duplicateDecision = null;
+  delete draft.approvalAttempt;
 }
 
 async function reviewLatestBulkIntake(button) {
@@ -6689,9 +6963,9 @@ async function reviewLatestBulkIntake(button) {
 
 function rememberSingleIntakeDraft(form) {
   const id = form.elements.intakeId.value;
-  const candidate = state.intake.find((item) => item.id === id);
   const revision = form.dataset.intakeRevision;
   const draft = intakeDrafts.get(id);
+  const candidate = state.intake.find((item) => item.id === id) || draft?.item;
   if (!candidate || !draft || draft.stale || form.dataset.intakeStale ||
       revision !== draft.revision || revision !== IntakeDuplicates.reviewRevision(candidate)) return;
   if (document.activeElement === form.elements.product) applyProductInference(form);
@@ -6700,11 +6974,16 @@ function rememberSingleIntakeDraft(form) {
     draft.duplicate = null;
     draft.duplicateDecision = null;
     draft.error = "";
+    delete draft.approvalAttempt;
   }
   for (const field of controls) draft.order[field.name] = field.value;
   draft.autoFields = new Set(controls.filter((field) => field.dataset.autoFilled === "true").map((field) => field.name));
   draft.learnProduct = form.elements.learnProduct.checked;
-  draft.learnNote = form.elements.learnNote.checked;
+  draft.learnNote = draft.learnProduct && form.elements.learnNote.checked;
+  if (draft.approvalAttempt && (draft.approvalAttempt.learnProduct !== draft.learnProduct || draft.approvalAttempt.learnNote !== draft.learnNote)) {
+    delete draft.approvalAttempt;
+  }
+  if (form.closest("dialog")?.open) draft.retain = true;
 }
 
 function openIntakeDialog(item) {
@@ -6774,7 +7053,8 @@ async function approveIntake(event) {
   const learnProduct = form.elements.learnProduct.checked;
   const learnNote = learnProduct && form.elements.learnNote.checked;
   const intakeId = values.intakeId;
-  const candidate = state.intake.find((item) => item.id === intakeId);
+  const draft = intakeDrafts.get(intakeId);
+  const candidate = state.intake.find((item) => item.id === intakeId) || draft?.item;
   const candidateRevision = form.dataset.intakeRevision;
   if (!candidate) {
     showToast("この候補は処理済みか、見つかりません。確認画面を閉じ、取込キューを確認してください。", { tone: "error" });
@@ -6803,11 +7083,25 @@ async function approveIntake(event) {
   const parsed = candidate.parsed || {};
   values.externalOrderNo = parsed.externalOrderNo || "";
   values.externalLineNo = parsed.externalLineNo || "";
+  rememberSingleIntakeDraft(form);
   intakeApproveBusy = true;
   setButtonState(button, "loading", "反映中");
   qsa("input, select, textarea, button[type='button']", form).forEach((control) => { control.disabled = true; });
   try {
-    const saved = await api.approveIntake({ intakeId, order: values, duplicateDecision: singleIntakeDecision, learnProduct, learnNote, candidateRevision });
+    const saved = await api.approveIntake(intakeApprovalRequest(draft, { intakeId, order: values, duplicateDecision: singleIntakeDecision, learnProduct, learnNote, candidateRevision,
+      editedFields: draft ? intakeEditedLearningFields(draft, values) : undefined }));
+    if (saved?.code === "INTAKE_APPROVAL_CONFLICT") {
+      if (draft) {
+        draft.error = saved.message;
+        draft.approvalConflict = true;
+        draft.selected = false;
+        delete draft.approvalAttempt;
+      }
+      const warning = qs("#intake-duplicate-warning");
+      warning.innerHTML = `<p role="status" class="bulk-row-error">${escapeHtml(saved.message)}</p>`;
+      warning.scrollIntoView({ block: "nearest" });
+      return;
+    }
     if (saved?.code === "INTAKE_CHANGED") {
       form.dataset.intakeStale = "true";
       const draft = intakeDrafts.get(intakeId);
@@ -6816,6 +7110,7 @@ async function approveIntake(event) {
       return;
     }
     if (saved?.code === "INTAKE_DUPLICATE") {
+      if (draft) delete draft.approvalAttempt;
       singleIntakeDuplicate = saved;
       singleIntakeDecision = null;
       qs("#intake-duplicate-warning").innerHTML = intakeDuplicateMarkup(saved, intakeId, false);
@@ -7123,9 +7418,11 @@ function bindEvents() {
     const actions = {
       "open-polishing-send": () => sendPolishingJob(button.dataset.orderId),
       "record-polishing-send": () => openPolishingDialog(button.dataset.orderId, "send"),
+      "open-polishing-history": () => openPolishingHistory(button.dataset.orderId),
+      "close-polishing-history": () => closeDialog(qs("#polishing-history-dialog")),
       "edit-polishing-date": () => openPolishingDialog(button.dataset.orderId, "date", button.dataset.eventRequestId),
       "cancel-polishing-send": () => openPolishingDialog(button.dataset.orderId, "cancel"),
-      "undo-polishing-return": () => undoPolishingReturn(button.dataset.orderId),
+      "undo-polishing-return": () => undoPolishingReturn(button.dataset.orderId, button.dataset.eventRequestId),
       "save-polishing-custom-rates": () => savePolishingCustomRates(button),
       "reset-polishing-custom-rates": () => resetPolishingCustomRates(button.dataset.orderId),
       "close-polishing-dialog": () => closeDialog(qs("#polishing-dialog")),
@@ -7328,8 +7625,8 @@ function bindEvents() {
   ["#bulk-intake-dialog", "#intake-dialog"].forEach((selector) => qs(selector).addEventListener("close", cancelIntakeDeletion));
   qs("#bulk-intake-all").addEventListener("change", (event) => {
     if (bulkIntakeBusy || pendingIntakeDeletion || pendingCustomerCorrection) return;
-    intakeDrafts.forEach((draft) => { draft.selected = event.target.checked; });
-    qsa("[data-bulk-select]").forEach((input) => { input.checked = event.target.checked; });
+    intakeDrafts.forEach((draft) => { if (!draft.approvalConflict) draft.selected = event.target.checked; });
+    qsa("[data-bulk-select]").forEach((input) => { if (!input.disabled) input.checked = event.target.checked; });
     updateBulkIntakeSelection();
   });
   qs("#bulk-intake-learn-product").addEventListener("change", () => updateIntakeLearningOptions());
@@ -7568,16 +7865,10 @@ function bindEvents() {
     renderDistributionWorkspace();
   });
 
-  window.addEventListener("beforeprint", () => {
-    if (state.printMode === "distribution") {
-      fitDistributionToPage();
-      document.body.classList.remove("is-printing-labels");
-      document.body.classList.add("is-printing-distribution");
-    } else if (state.printMode === "labels") document.body.classList.add("is-printing-labels");
-  });
+  window.addEventListener("beforeprint", prepareBrowserPrint);
   window.addEventListener("afterprint", () => {
     if (state.printMode === "distribution") finishDistributionPrint();
-    else finishLabelPrintPreview();
+    else if (state.printMode === "labels") finishLabelPrintPreview();
   });
 
   if (!isAppsScript && api.channel) {

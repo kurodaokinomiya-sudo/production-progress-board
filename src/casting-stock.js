@@ -304,9 +304,22 @@ globalThis.CastingStock = (function () {
     updateOrderBalance(order, row.id);
   }
 
-  function editOrder(state, row) {
+  function checkOrderDateAgainstReceipts(state, order, orderDate) {
+    if (orderDate === order.date) return;
+    let earliest = orderDate;
+    for (const receipt of state.activeByPart.get(order.partId)) {
+      if (receipt.type === "receive" && receipt.date < earliest &&
+          state.history.get(receipt.id).receipts.some(allocation => allocation.orderId === order.id)) {
+        earliest = receipt.date;
+      }
+    }
+    if (earliest < orderDate) fail(earliest + "の入庫がこの発注にひも付いています。発注日をその入庫日以前にしてください。");
+  }
+
+  function editOrder(state, row, checkOrderDates) {
     const order = findOrder(state, row.orderId, row.expectedOrderRevision);
     if (!order || order.cancelled) fail("変更できる発注が見つかりません。画面を更新してください。");
+    if (checkOrderDates) checkOrderDateAgainstReceipts(state, order, row.orderDate);
     Object.assign(row, { partId: order.partId, variant: order.variant });
     changeOrderDetails(order, row, { quantity: row.quantity, date: row.orderDate, dueDate: row.dueDate, note: row.note });
   }
@@ -352,9 +365,16 @@ globalThis.CastingStock = (function () {
     changeStock(state, row, row.toVariant, row.toLocation, row.quantity);
   }
 
-  function receiveStock(state, row) {
+  function receiveStock(state, row, checkOrderDates) {
     if (row.variant === "unclassified") fail("入庫する品目の加工区分を選択してください。");
-    const pending = pendingOrdersFor(state, row);
+    const allPending = pendingOrdersFor(state, row);
+    const pending = checkOrderDates ? allPending.filter(order => order.date <= row.date) : allPending;
+    if (row.orderId && allPending.length && !pending.length) {
+      const order = allPending[0];
+      const reviewed = row.expectedOrders?.find(review => review.id === order.id);
+      if (reviewed && reviewed.revision !== order.revision) orderChanged();
+      fail("入庫日は指定した発注の発注日（" + order.date + "）以降にしてください。");
+    }
     const remainder = reviewedOrderRemainder(row, pending);
     const order = row.orderId && openOrder(state, row.orderId);
     if (order && !pendingOrderMatches(order, row)) fail("発注した品目と加工区分を確認してください。");
@@ -364,7 +384,8 @@ globalThis.CastingStock = (function () {
       row.closedRemainder = remainder - row.quantity;
     }
     const reviewed = row.expectedOrderRemainder !== undefined || row.expectedOrders !== undefined;
-    if ((order || reviewed) && remainder > 0 && row.quantity > remainder && !row.confirmOverReceipt) {
+    const confirmExcess = checkOrderDates ? allPending.length > 0 : (order || reviewed) && remainder > 0;
+    if (confirmExcess && row.quantity > remainder && !row.confirmOverReceipt) {
       fail("入庫数が発注残を超えています。入庫する数量を確認してください。");
     }
     changeStock(state, row, row.variant, row.location, row.quantity);
@@ -390,7 +411,9 @@ globalThis.CastingStock = (function () {
       allocations.push({ orderId: purchase.id, quantity: allocated });
       receipts.push({ orderId: purchase.id, quantity: received });
     }
-    if (row.confirmOverReceipt && matching.length && unallocated > 0) row.excessQuantity = unallocated;
+    if (row.confirmOverReceipt && (matching.length || checkOrderDates && allPending.length) && unallocated > 0) {
+      row.excessQuantity = unallocated;
+    }
     if (state.fixedStorage || row.confirmOverReceipt || row.completeOrder) row.orderAllocations = allocations;
     return { receipts, receiptSlots };
   }
@@ -431,13 +454,15 @@ globalThis.CastingStock = (function () {
     return state.activeByPart.get(partId).filter(row => row.type === "count").map(row => state.history.get(row.id));
   }
 
-  function quantityCorrectionContext(state, recorded, counts) {
+  function quantityCorrectionContext(state, recorded, counts, checkOrderDates = true) {
     const { row } = recorded;
     const { components, stock, laterCountPreserved } = stockCorrectionContext(state, recorded, counts);
     const orders = (recorded.receiptSlots || []).map(slot => {
       const order = state.orders.get(slot.orderId);
       const applied = recorded.receipts.find(receipt => receipt.orderId === order.id)?.quantity ?? 0;
-      return { ...slot, applied, date: order.date, quantity: order.quantity, received: order.received,
+      // A moved order cannot take more of an earlier receipt. Preserve any older allocation until it is reduced or reversed.
+      const receiptLimit = checkOrderDates && order.date > row.date ? applied : undefined;
+      return { ...slot, applied, receiptLimit, date: order.date, quantity: order.quantity, received: order.received,
         remaining: order.cancelled ? 0 : order.remaining, closed: Boolean(order.cancelled || order.shortClosed) };
     });
     return { components, correction: { quantity: recorded.correctedQuantity ?? row.quantity,
@@ -456,8 +481,9 @@ globalThis.CastingStock = (function () {
     const orderChanges = [];
     let unallocated = amount;
     for (const order of correction.orders) {
-      const allocated = Math.min(unallocated, order.capacity);
-      const received = order.trackExcess ? unallocated : allocated;
+      const allowed = Math.min(unallocated, order.receiptLimit ?? Infinity);
+      const allocated = Math.min(allowed, order.capacity);
+      const received = order.trackExcess ? allowed : allocated;
       unallocated -= allocated;
       if (allocated) allocations.push({ orderId: order.orderId, quantity: allocated });
       if (received) receipts.push({ orderId: order.orderId, quantity: received });
@@ -501,12 +527,12 @@ globalThis.CastingStock = (function () {
     }
   }
 
-  function correctQuantity(state, row) {
+  function correctQuantity(state, row, checkOrderDates) {
     const recorded = state.history.get(row.targetId);
     const target = recorded?.row;
     if (!target || target.reversed || !STOCK_ACTIONS.includes(target.type) ||
         state.partRevisions.get(target.partId) !== row.expectedRevision) recordChanged();
-    const { correction, components } = quantityCorrectionContext(state, recorded, activeCounts(state, target.partId));
+    const { correction, components } = quantityCorrectionContext(state, recorded, activeCounts(state, target.partId), checkOrderDates);
     const plan = correctionPlan({ type: target.type, correction }, row.quantity);
     if (plan.difference === 0) fail("変更する数量を入力してください。");
     Object.assign(row, { partId: target.partId, variant: target.variant, location: target.location, toVariant: target.toVariant,
@@ -562,7 +588,7 @@ globalThis.CastingStock = (function () {
       remainingBefore: order.cancelled ? 0 : order.remaining, remainingAfter };
   }
 
-  function cancellationPlan(state, recorded, counts) {
+  function cancellationPlan(state, recorded, counts, checkOrderDates = true) {
     const target = recorded.row;
     const plan = { stockChanges: [], orderChanges: [], laterCountPreserved: false, components: [], difference: 0 };
     if (STOCK_ACTIONS.includes(target.type)) {
@@ -605,6 +631,7 @@ globalThis.CastingStock = (function () {
       if (!plan.nextChange) {
         const order = state.orders.get(target.orderId);
         const restored = recorded.restoredOrder ?? target.previousOrder;
+        if (checkOrderDates) checkOrderDateAgainstReceipts(state, order, restored.date);
         const remaining = order.cancelled || order.shortClosed ? 0 : Math.max(0, restored.quantity - order.received);
         plan.orderChanges.push(cancellationOrderChange(order, order.received, remaining));
       }
@@ -616,14 +643,14 @@ globalThis.CastingStock = (function () {
     return plan;
   }
 
-  function reverseRecord(state, row, selected = false) {
+  function reverseRecord(state, row, selected, checkOrderDates) {
     const recorded = state.history.get(row.targetId);
     const target = recorded?.row;
     const active = target && state.activeByPart.get(target.partId);
     let plan;
     if (selected) {
       if (!active?.includes(target) || state.partRevisions.get(target.partId) !== row.expectedRevision) recordChanged();
-      plan = cancellationPlan(state, recorded, activeCounts(state, target.partId));
+      plan = cancellationPlan(state, recorded, activeCounts(state, target.partId), checkOrderDates);
     } else if (!active || active[active.length - 1] !== target) {
       fail("その記録を取り消せません。同じ品目の新しい記録から確認してください。");
     }
@@ -650,7 +677,9 @@ globalThis.CastingStock = (function () {
       if (plan?.nextChange) {
         plan.nextChange.restoredOrder = restored;
       } else {
-        changeOrderDetails(state.orders.get(target.orderId), row, restored);
+        const order = state.orders.get(target.orderId);
+        if (!plan && checkOrderDates) checkOrderDateAgainstReceipts(state, order, restored.date);
+        changeOrderDetails(order, row, restored);
         Object.assign(row, { quantity: restored.quantity, orderDate: restored.date, dueDate: restored.dueDate, note: restored.note });
       }
     }
@@ -667,7 +696,7 @@ globalThis.CastingStock = (function () {
       const excess = recorded.correctedAllocations
         ? row.quantity - recorded.correctedAllocations.reduce((sum, allocation) => sum + allocation.quantity, 0)
         : target.excessQuantity;
-      if (excess > 0 && recorded.receiptSlots.length) row.excessQuantity = excess;
+      if (excess > 0 && (recorded.receiptSlots.length || target.excessQuantity > 0)) row.excessQuantity = excess;
     }
     if (target.type === "threshold") {
       const restored = recorded.restoredThreshold === undefined ? target.previousThreshold : recorded.restoredThreshold;
@@ -696,6 +725,7 @@ globalThis.CastingStock = (function () {
 
   function record(state, event) {
     if (!event || !Number.isFinite(Date.parse(event.createdAt)) || typeof event.actor !== "string") fail("鋳物在庫の記録日時または操作者を確認してください。");
+    const checkOrderDates = event.checkOrderDates === true;
     const input = normalizeRequest(event.request, state.fixedStorage ? state : undefined, isLegacyTaLever(event.request));
     if (state.history.has(input.opId) || state.orders.has(input.opId)) fail("鋳物在庫の記録IDが重複しています。");
     const row = { ...input, id: input.opId, createdAt: event.createdAt, actor: event.actor, changes: [], reversed: false };
@@ -704,11 +734,11 @@ globalThis.CastingStock = (function () {
 
     if (row.type === "reverseSelected") {
       row.type = "reverse";
-      reverseRecord(state, row, true);
+      reverseRecord(state, row, true, checkOrderDates);
     } else if (row.type === "reverse") {
-      reverseRecord(state, row);
+      reverseRecord(state, row, false, checkOrderDates);
     } else if (row.type === "correctQuantity") {
-      correctQuantity(state, row);
+      correctQuantity(state, row, checkOrderDates);
     } else if (row.type === "setNote") {
       setStockNote(state, row);
     } else if (row.type === "cancelOrder") {
@@ -717,7 +747,7 @@ globalThis.CastingStock = (function () {
       order.cancelled = true;
       order.revision = row.id;
     } else if (row.type === "editOrder") {
-      editOrder(state, row);
+      editOrder(state, row, checkOrderDates);
     } else {
       const variant = getPartVariant(state, row.partId, row.variant);
       const item = state.items.get(row.partId);
@@ -731,7 +761,7 @@ globalThis.CastingStock = (function () {
           changeStock(state, row, row.variant, row.location, -row.quantity);
           break;
         case "receive":
-          receipt = receiveStock(state, row);
+          receipt = receiveStock(state, row, checkOrderDates);
           break;
         case "process":
         case "classify":
@@ -865,10 +895,11 @@ globalThis.CastingStock = (function () {
       if (JSON.stringify(existing.input) !== JSON.stringify(request)) fail("同じ記録IDで異なる内容を保存できません。画面を更新してから入力してください。");
       return { event: null, snapshot: snapshot(seed, state) };
     }
-    // A receipt without an order ID allocates against the orders at its position in the ledger.
+    // Preserve allocations and corrections written before receipt dates limited which orders were eligible.
     // A distinct stored type makes older deployments reject unfamiliar completion records.
     const storedRequest = request.completeOrder ? { ...request, type: "receiveAndComplete" } : request;
     const event = { request: storedRequest, createdAt: metadata.createdAt, actor: metadata.actor || "" };
+    if (["receive", "editOrder", "correctQuantity", "reverse", "reverseSelected"].includes(request.type)) event.checkOrderDates = true;
     record(state, event);
     return { event, snapshot: snapshot(seed, state) };
   }

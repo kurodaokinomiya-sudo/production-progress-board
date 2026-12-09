@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
+import {webcrypto} from "node:crypto";
 import {readFile} from "node:fs/promises";
 import vm from "node:vm";
 import test from "node:test";
 import {localProductMetadata} from "../tools/local-product-master.mjs";
 
 const source=await readFile(new URL("../src/app.js",import.meta.url),"utf8");
+const intakeDuplicates=await readFile(new URL("../src/intake-duplicates.js",import.meta.url),"utf8");
 function harness(){
   const storage=new Map();
-  const context=vm.createContext({Date,Intl,Math,Number,Object,String,Array,RegExp,Set,Map,JSON,URL,structuredClone,setTimeout,clearTimeout,
+  const context=vm.createContext({Date,Intl,Math,Number,Object,String,Array,RegExp,Set,Map,JSON,URL,structuredClone,setTimeout,clearTimeout,crypto:webcrypto,
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},window:{},document:{querySelector(){},querySelectorAll:()=>[]},
     fetch:async(url,request)=>({ok:true,json:async()=>url==="/api/local/product-metadata"?localProductMetadata(JSON.parse(request.body)):{} }),
   });
-  vm.runInContext(source.slice(0,source.indexOf("async function init()"))+"\nglobalThis.ui={api,productDisplayName,labelTitle,orderTableRows,productLabelMarkup};",context);
+  vm.runInContext(intakeDuplicates+"\n"+source.slice(0,source.indexOf("async function init()"))+"\nstate.access={role:'editor',canEdit:true}; globalThis.ui={api,productDisplayName,labelTitle,orderTableRows,productLabelMarkup,labelPrintItem};",context);
   return context.ui;
 }
 
@@ -41,4 +43,55 @@ test("the ledger and print label highlight only ズレピン and escape the prod
   assert.ok(label.includes(`<span>${markedName}</span>`));
   assert.ok(row.includes('aria-label="クロワードパンチ &lt;特注&gt; 白銅・ズレピンの詳細を表示"'));
   assert.doesNotMatch(row + label, /<特注>/);
+});
+
+test("print confirmation keeps another job's polishing history saved while the metadata request is pending", async () => {
+  const ui = harness();
+  const order = { customer: "合成", product: "鋭匙鉗子 合成", quantity: 2, labelPrintStatus: "waiting" };
+  const printing = await ui.api.saveJob({ ...order, id: "PRINT" });
+  const polishing = await ui.api.saveJob({ ...order, id: "POLISH" });
+  const original = ui.api.productMetadata.bind(ui.api);
+  let release, started;
+  const pending = new Promise((resolve) => { started = resolve; });
+  const wait = new Promise((resolve) => { release = resolve; });
+  ui.api.productMetadata = async (input) => {
+    if (input.jobs.some((job) => job.id === printing.id)) {
+      started();
+      await wait;
+    }
+    return original(input);
+  };
+  const confirmation = ui.api.markLabelsPrinted({ requestId: "print-test", jobs: [ui.labelPrintItem(printing)] });
+  await pending;
+  try {
+    await ui.api.savePolishingMovement({ requestId: "polish-test", action: "send", items: [{ id: polishing.id, version: polishing.version, quantity: 2 }] });
+  } finally { release(); }
+  await confirmation;
+  const data = ui.api.read();
+  assert.equal(data.jobs.find((job) => job.id === printing.id).labelPrintStatus, "printed");
+  assert.equal(data.jobs.find((job) => job.id === polishing.id).polishing.sentQuantity, 2);
+  assert.equal(data.logs.filter((log) => log.detail.requestId === "polish-test").length, 1);
+});
+
+test("approving a material in an imported name creates the same scoped label rule and reprint state locally", async () => {
+  const ui = harness();
+  const order = { customer: "合成", product: "鋭匙鉗子 合成", productCode: "SYN-01", specShape: "直", specLength: "18cm",
+    bladeWidth: "3mm", quantity: 2, labelPrintStatus: "printed" };
+  const first = await ui.api.saveJob({ ...order, id: "PREVIOUS", serialNo: "PREVIOUS" });
+  const otherSpec = await ui.api.saveJob({ ...order, id: "OTHER-SPEC", serialNo: "OTHER-SPEC", specShape: "曲" });
+  const data = ui.api.read();
+  const imported = { ...order, product: "鋭匙鉗子 合成 白銅", serialNo: "IMPORTED" };
+  data.intake = [{ id: "IMPORT", sourceType: "text", sourceRef: "source-IMPORT", status: "pending", parsed: imported }];
+  ui.api.write(data);
+  const request = { intakeId: "IMPORT", order: imported, learnProduct: false };
+  const result = await ui.api.approveIntake(request);
+  const reloaded = await ui.api.getSnapshot();
+  const reset = reloaded.jobs.find((job) => job.id === first.id);
+  assert.equal(reset.labelPrintStatus, "reprint");
+  assert.equal(reset.version, first.version + 1);
+  assert.match(ui.labelTitle(reset), /白銅/);
+  assert.equal(reloaded.jobs.find((job) => job.id === otherSpec.id).labelPrintStatus, "printed");
+  const stored = ui.api.read();
+  assert.equal((await ui.api.approveIntake(request)).id, result.id);
+  assert.deepEqual(ui.api.read(), stored);
 });

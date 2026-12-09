@@ -52,15 +52,24 @@ function harness({ intakes = [], jobs = [], saveFailure, statusFailure } = {}) {
       calls.locks += 1;
       return callback();
     },
-    readIntake_: () => copy(rows.intakes),
+    readIntake_: () => copy(rows.intakes).map((entry, index) => ({ ...entry, _rowNumber: index + 2 })),
     readJobs_: () => copy(rows.jobs),
+    readRows_: (name) => name === context.APP.SHEETS.JOBS ? copy(rows.jobs).map((job, index) => {
+      const values = context.jobToRow_(job);
+      return { ...Object.fromEntries(context.APP.JOB_HEADERS.map((field, column) => [field, values[column]])), _rowNumber: index + 2 };
+    }) : [],
     saveJobUnlocked_: (input) => {
       calls.saves.push(copy(input));
       const job = context.normalizeJobInput_(input, null);
       job.id = `JOB-${rows.jobs.length + 1}`;
       if (saveFailure && saveFailure(input, job)) throw new Error("案件保存に失敗しました。");
       rows.jobs.push(copy(job));
+      context.appendLog_("job.create", "job", job.id, { requestId: input.requestId });
       return job;
+    },
+    writeIntakeApproval_: (candidate, receipt) => {
+      candidate.parsed._approval = receipt;
+      rows.intakes[candidate._rowNumber - 2].parsed = copy(candidate.parsed);
     },
     updateIntakeStatus_: (id, status) => {
       calls.statuses.push({ id, status });
@@ -73,6 +82,9 @@ function harness({ intakes = [], jobs = [], saveFailure, statusFailure } = {}) {
     appendLog_: (action, entityType, entityId, detail) => {
       calls.logs.push({ action, entityType, entityId, detail });
     },
+    loggedRequestEntityIds_: (action, entityType, requestId) => new Set(calls.logs
+      .filter(log => log.action === action && log.entityType === entityType && log.detail.requestId === requestId)
+      .map(log => log.entityId)),
   });
   return { context, rows, calls };
 }
@@ -186,17 +198,16 @@ test("同じ候補IDの重複は全件を無書込で拒否する", () => {
 });
 
 test("承認済み候補はアーカイブ済み案件も返し、再試行で新規案件を作らない", () => {
+  const h = harness({ intakes: [pending("I-1", { status: "approved" })] });
+  const order = validOrder();
   const archivedJob = {
+    ...h.context.normalizeBulkIntakeOrder_("I-1", order, h.rows.intakes[0]).normalized,
     id: "JOB-ARCHIVED",
-    customer: "検証用商事",
-    product: "ケリソンパンチ 18cm",
-    sourceType: "intake",
-    sourceRef: "I-1",
     archived: true,
     version: 2,
   };
-  const h = harness({ intakes: [pending("I-1", { status: "approved" })], jobs: [archivedJob] });
-  const result = h.context.approveIntakes({ items: [{ intakeId: "I-1", order: {} }] });
+  h.rows.jobs.push(archivedJob);
+  const result = h.context.approveIntakes({ items: [{ intakeId: "I-1", order }] });
 
   assert.equal(result.errors.length, 0);
   assert.equal(result.items.length, 1);
@@ -206,6 +217,7 @@ test("承認済み候補はアーカイブ済み案件も返し、再試行で�
   assert.equal(h.calls.saves.length, 0);
   assert.equal(h.calls.statuses.length, 0);
   assert.equal(h.rows.jobs.length, 1);
+  assert.equal(h.context.approveIntake({ intakeId: "I-1", order: { ...order, quantity: 9 } }).code, "INTAKE_APPROVAL_CONFLICT");
 });
 
 test("旧形式でsourceRefを共有する兄弟候補は1案件へ誤紐付けせず無書込にする", () => {
@@ -219,6 +231,7 @@ test("旧形式でsourceRefを共有する兄弟候補は1案件へ誤紐付け�
       id: "JOB-LEGACY",
       customer: "検証用商事",
       product: "ケリソンパンチ 18cm",
+      stages: freshStages(),
       sourceType: "email",
       sourceRef: sharedRef,
       archived: false,
@@ -256,7 +269,10 @@ test("保存後の候補状態失敗は部分結果として返し、再試行�
   assert.equal(h.rows.jobs.length, 1);
   assert.equal(h.rows.intakes[0].status, "pending");
 
-  const second = h.context.approveIntakes({ items: [{ intakeId: "I-1", order: {} }] });
+  const conflict = h.context.approveIntake({ intakeId: "I-1", order: validOrder({ quantity: 9 }) });
+  assert.equal(conflict.code, "INTAKE_APPROVAL_CONFLICT");
+  assert.equal(h.rows.intakes[0].status, "pending");
+  const second = h.context.approveIntakes(request);
   assert.equal(second.errors.length, 0);
   assert.equal(second.items[0].job.id, h.rows.jobs[0].id);
   assert.equal(h.rows.jobs.length, 1);

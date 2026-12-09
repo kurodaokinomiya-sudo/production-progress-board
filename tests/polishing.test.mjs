@@ -62,6 +62,9 @@ function harness(initial = []) {
     getSpreadsheet_: () => spreadsheet,
     ensureSystem_: () => { ctx.ensurePolishingSheet_(spreadsheet); },
     appendLog_: (...entry) => logs.push(entry),
+    loggedRequestEntityIds_: (action, entityType, requestId) => new Set(logs
+      .filter(([event, type, , detail]) => event === action && type === entityType && detail.requestId === requestId)
+      .map(([, , id]) => id)),
   });
   return { context: ctx, grids, writes, logs, scriptProperties, mirrorState, jobs: () => ctx.readJobs_() };
 }
@@ -353,7 +356,7 @@ test("undo-return restores the whole return to polishing and resets finishing wi
     assert.equal(undone.polishing.returnedQuantity, 0);
     assert.equal(h.context.polishingOutstanding_(undone.polishing), 5);
     assert.deepEqual(JSON.parse(JSON.stringify(undone.polishing.history.slice(0, 2))), fullReturnState().history, "original send and return remain in the history");
-    assert.deepEqual(JSON.parse(JSON.stringify(undone.polishing.history[2])), { requestId: "undo", action: "undo-return", quantity: 5, at: fixedNow, returnRequestId: "returned" });
+    assert.deepEqual(JSON.parse(JSON.stringify(undone.polishing.history[2])), { requestId: "undo", action: "undo-return", quantity: 5, at: fixedNow, resultVersion: undone.version, returnRequestId: "returned" });
     assert.equal(undone.stages.finish.status, "not_started");
     assert.equal(undone.stages.finish.assignee, "望");
     assert.equal(undone.shippingStatus, "not_ready");
@@ -621,6 +624,49 @@ test("readable polishing mirror is derived from canonical jobs and updated by mo
   assert.equal(mirror[1][9], "中");
   assert.match(mirror[1][10], /^2026\/10\/05/);
   assert.match(mirror[1][11], /^2026\/10\/05/);
+});
+
+test("mirror uses the latest active business return date after out-of-order entries, corrections and undo", () => {
+  const seed = harness();
+  for (const dates of [["2026-09-30", "2026-10-02"], ["2026-10-02", "2026-09-30"], ["2026-10-02", "2026-10-02"]]) {
+    const h = harness([fixture(seed.context, "A", { quantity: 4 })]);
+    const c = h.context;
+    c.savePolishingMovement({ ...move("A", 1, 4, "send"), date: "2026-09-29" });
+    c.savePolishingMovement({ ...move("A", 2, 2, "return-1", "return"), date: dates[0] });
+    c.savePolishingMovement({ ...move("A", 3, 2, "return-2", "return"), date: dates[1] });
+    const mirrorRow = () => h.grids.get(c.APP.SHEETS.POLISHING)[1];
+    assert.deepEqual(mirrorRow().slice(6, 9), [4, 4, 0]);
+    assert.equal(mirrorRow()[11], "2026/10/02 00:00");
+    c.savePolishingEventDate({ id: "A", version: 4, eventRequestId: "return-2", requestId: "correct", date: "2026-10-03" });
+    assert.equal(mirrorRow()[11], "2026/10/03 00:00");
+    c.savePolishingMovement(undoReturn("A", 5, 2, "undo", "return-2"));
+    c.syncPolishingMirror_();
+    assert.deepEqual(mirrorRow().slice(6, 9), [4, 2, 2]);
+    assert.equal(mirrorRow()[11], dates[0].replaceAll("-", "/") + " 00:00");
+    assert.deepEqual(Array.from(h.jobs()[0].polishing.history, (event) => event.requestId), ["send", "return-1", "return-2", "undo"]);
+  }
+});
+
+test("return undo preserves audit history and allows a real earlier return within dated dispatch quantities", () => {
+  const seed = harness();
+  const h = harness([fixture(seed.context, "A", { quantity: 6 })]);
+  const c = h.context;
+  c.savePolishingMovement({ ...move("A", 1, 4, "send-1"), date: "2026-09-20" });
+  c.savePolishingMovement({ ...move("A", 2, 4, "wrong", "return"), date: "2026-09-22" });
+  c.savePolishingMovement({ ...move("A", 3, 2, "send-2"), date: "2026-09-30" });
+  c.savePolishingEventDate({ id: "A", version: 4, eventRequestId: "wrong", requestId: "correct", date: "2026-10-01" });
+  c.savePolishingMovement(undoReturn("A", 5, 4, "undo", "wrong"));
+  assert.throws(() => c.savePolishingMovement({ ...move("A", 6, 4, "too-early", "return"), date: "2026-09-19" }), /発送日より前/);
+  assert.throws(() => c.savePolishingMovement({ ...move("A", 6, 5, "too-many", "return"), date: "2026-09-29" }), /発送日より前/);
+  c.savePolishingMovement({ ...move("A", 6, 2, "actual-1", "return"), date: "2026-09-20" });
+  const returned = c.savePolishingMovement({ ...move("A", 7, 4, "actual-2", "return"), date: "2026-09-30" }).jobs[0];
+  const mirror = h.grids.get(c.APP.SHEETS.POLISHING)[1];
+  assert.deepEqual(mirror.slice(6, 9), [6, 6, 0]);
+  assert.equal(mirror[11], "2026/09/30 00:00");
+  assert.equal(c.finalFinishingReady_(returned), true);
+  assert.equal(returned.polishing.history[1].dateEdits[0].date, "2026-10-01");
+  assert.equal(returned.polishing.history[3].at, fixedNow);
+  assert.deepEqual(Array.from(c.polishingActiveReturns_(returned.polishing), (entry) => entry.requestId), ["actual-1", "actual-2"]);
 });
 
 test("malformed stored polishing history is rejected without dropping recorded quantities", () => {

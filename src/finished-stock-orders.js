@@ -2,6 +2,7 @@
 var FinishedStockOrders = (function () {
   "use strict";
   var MAX_QUANTITY = 1000000;
+  var SHIPMENT_IDENTITY_ISSUE = "在庫出荷履歴と得意先・連番・製品が一致しません。注文を履歴に合わせるか、訂正する出荷を履歴から取り消してください。";
 
   function text(value) { return String(value === undefined || value === null ? "" : value).trim(); }
   function normalizedText(value) {
@@ -76,8 +77,8 @@ var FinishedStockOrders = (function () {
     Object.keys(schedules).forEach(function (jobId) { result[jobId] = schedules[jobId].event; });
     return result;
   }
-  function historyState(history) {
-    var reversed = Object.create(null), shipped = Object.create(null);
+  function activeShipmentsByJob(history) {
+    var reversed = Object.create(null), shipments = Object.create(null);
     (history || []).forEach(function (event) {
       if (!event) return;
       if (event.action === "reverse" && text(event.eventId)) reversed[text(event.eventId)] = true;
@@ -85,9 +86,24 @@ var FinishedStockOrders = (function () {
     (history || []).forEach(function (event) {
       if (!event || event.action !== "ship" || reversed[text(event.id)] || !text(event.orderJobId)) return;
       var jobId = text(event.orderJobId);
-      shipped[jobId] = (shipped[jobId] || 0) + quantity(event.quantity);
+      (shipments[jobId] || (shipments[jobId] = [])).push(event);
     });
-    return { reversed: reversed, shipped: shipped };
+    return shipments;
+  }
+  function shipmentMatches(event, job, identity, previous) {
+    if (isStockOnly(job) || (identity && event.productId && text(event.productId) !== identity)) return false;
+    // Older records may only have an order reference or the linked job ID.
+    // Preserve what they establish and keep unknown destination fields as saved during edits.
+    var customer = text(event.customer) || text(previous && previous.customer);
+    if (customer && customer !== text(job.customer)) return false;
+    var capturedSerial = event.serialNo !== undefined && event.serialNo !== null;
+    if (capturedSerial && text(event.serialNo) !== text(job.serialNo)) return false;
+    var reference = text(event.orderRef);
+    if (reference) return reference === (text(job.serialNo) || text(job.id));
+    return !previous || capturedSerial || text(previous.serialNo) === text(job.serialNo);
+  }
+  function shipmentQuantity(events) {
+    return events.reduce(function(sum, event) { return sum + quantity(event.quantity); }, 0);
   }
   function customerManufacturingQuantity(job) {
     if (isStockOnly(job)) return 0;
@@ -99,18 +115,20 @@ var FinishedStockOrders = (function () {
   }
   function withCompletedShipmentQuantities(jobs, events) {
     // Break ties between older, date-only schedules in favor of the last appended event.
-    var schedules = newestSchedules(events.slice().reverse(), false), shipments;
+    var schedules = newestSchedules(events.slice().reverse(), false), shipments = activeShipmentsByJob(events);
     return jobs.map(function (job) {
       if (job.archived || job.shippingStatus !== "shipped" || isStockOnly(job)) return job;
-      var jobId = text(job.id), schedule = schedules[jobId], total;
+      var jobId = text(job.id), schedule = schedules[jobId], total, linked = shipments[jobId] || [];
+      if (linked.some(function(event) { return !shipmentMatches(event, job, text(schedule && schedule.productId)); })) {
+        return Object.assign({}, job, { customerShipmentQuantity: null });
+      }
       if (job.completionKind === "stock_fulfillment") {
-        if (!shipments) shipments = historyState(events).shipped;
-        total = shipments[jobId];
+        total = linked.length ? shipmentQuantity(linked) : null;
         if (schedule && schedule.orderQuantity !== undefined && Number(schedule.orderQuantity) !== total) total = null;
       } else {
         // The recorded customer order includes both the earlier stock delivery and completed manufactured units.
         if (!schedule || schedule.orderQuantity === undefined) return job;
-        total = schedule.orderQuantity;
+        total = shipmentQuantity(linked) > Number(schedule.orderQuantity) ? null : schedule.orderQuantity;
       }
       var quantity = text(total) && isValidQuantity(total, false) ? Number(total) : null;
       return Object.assign({}, job, { customerShipmentQuantity: quantity });
@@ -130,7 +148,7 @@ var FinishedStockOrders = (function () {
     var identify = typeof options.productFor === "function" ? options.productFor : function () { return null; };
     var history = Array.isArray(baseSnapshot.history) ? baseSnapshot.history : [];
     var schedules = newestSchedules(history), completionUpdates = newestSchedules(history, true);
-    var movement = historyState(history), issues = [], planIssues = options.planIssues || {};
+    var shipments = activeShipmentsByJob(history), issues = [], planIssues = options.planIssues || {};
     function completionOverride(job) {
       var entry = completionUpdates[text(job.id)];
       return date(entry && entry.completionDate);
@@ -148,11 +166,11 @@ var FinishedStockOrders = (function () {
         issues.push(issueRow(job, undefined, undefined, planIssues[job.id]));
         return;
       }
-      var stockOnly = isStockOnly(job), active = job.shippingStatus !== "shipped";
+      var stockOnly = isStockOnly(job), active = job.shippingStatus !== "shipped", linked = shipments[text(job.id)] || [];
       var existingPlan = (baseSnapshot.plans || []).find(function (plan) { return text(plan.jobId) === text(job.id); });
       var existingReceived = quantity(existingPlan && existingPlan.receivedQuantity);
       if (stockOnly && !active && plannedQuantity(job) <= existingReceived) return;
-      if (!active && !stockOnly) return;
+      if (!active && !stockOnly && !linked.length) return;
       var identity = null, identificationError = "";
       try { identity = identify(job); }
       catch (error) { identificationError = text(error && error.message || error); }
@@ -174,13 +192,18 @@ var FinishedStockOrders = (function () {
         return;
       }
       var schedule = schedules[text(job.id)] || null;
+      if (linked.some(function(event) { return !shipmentMatches(event, job, pid); })) {
+        issues.push(issueRow(job, code, productName, SHIPMENT_IDENTITY_ISSUE));
+        return;
+      }
       if (stockOnly) {
         if (schedule && quantity(schedule.orderQuantity) > 0) {
           issues.push(issueRow(job, code, productName, "在庫専用案件の出荷予定には注文数量0を指定してください。"));
         }
         return;
       }
-      var shipped = movement.shipped[text(job.id)] || 0;
+      if (!active) return;
+      var shipped = shipmentQuantity(linked);
       var currentCustomerQuantity = customerManufacturingQuantity(job) ?? 0;
       var ordered = schedule && schedule.orderQuantity !== undefined ? quantity(schedule.orderQuantity) : quantity(currentCustomerQuantity);
       if (shipped > ordered) issues.push(issueRow(job, code, productName, "出荷済み数量が注文数量を超えています。"));
@@ -324,5 +347,6 @@ var FinishedStockOrders = (function () {
   }
 
   return { project: project, forecast: forecast, isStockOnly: isStockOnly, isShipmentSchedule: isShipmentSchedule, plannedQuantity: plannedQuantity,
-    customerManufacturingQuantity: customerManufacturingQuantity, withCompletedShipmentQuantities: withCompletedShipmentQuantities };
+    customerManufacturingQuantity: customerManufacturingQuantity, withCompletedShipmentQuantities: withCompletedShipmentQuantities,
+    shipmentMatches: shipmentMatches, SHIPMENT_IDENTITY_ISSUE: SHIPMENT_IDENTITY_ISSUE };
 }());

@@ -60,9 +60,13 @@ const themes = [
 ];
 const rowText = ["ink", "ink-2", "neutral", "muted", "accent", "success", "warning", "danger"];
 for (const { prefix } of themes) {
+  pairs.push([prefix + "attaching-ink", prefix + "attaching", 4.5]);
+  pairs.push([prefix + "focus-outer", prefix + "attaching", 3]);
+  pairs.push([prefix + "attaching", prefix + "surface", 3]);
   for (const background of ["row-alt", "row-hover"]) {
     pairs.push(...rowText.map((foreground) => [prefix + foreground, prefix + background, 4.5]));
     pairs.push([prefix + "focus", prefix + background, 3]);
+    pairs.push([prefix + "attaching", prefix + background, 3]);
   }
 }
 
@@ -112,14 +116,15 @@ for (const [foreground, background, minimum] of pairs) {
   console.log(`${passed ? "PASS" : "FAIL"} ${foreground}/${background}: ${result.toFixed(2)} (min ${minimum})`);
 }
 
-// Project thresholds keep row states distinguishable independently of text contrast.
+// Project thresholds keep row and stage colors distinguishable independently of text contrast.
 for (const { prefix, stripeDistance } of themes) {
-  const rowPairs = [
+  const colorPairs = [
     ["row-alt", "surface", stripeDistance],
     ["row-hover", "surface", 0.08],
     ["row-hover", "row-alt", 0.08],
+    ["attaching", "working", 0.08],
   ];
-  for (const [first, second, minimum] of rowPairs) {
+  for (const [first, second, minimum] of colorPairs) {
     const distance = oklabDistance(tokens[prefix + first], tokens[prefix + second]);
     const passed = distance >= minimum;
     failed ||= !passed;

@@ -172,7 +172,10 @@ var IntakeLearning = (function () {
       return { rules: rules, changed: false, message: "製品情報が長すぎるため、修正を共有できません。" };
     }
     var source = sourcePrepared.values, finalValues = targetPrepared.values, projectedValues = parsedPrepared.values;
-    var manualFields = FIELDS.filter(function (field) { return !same(field, projectedValues[field], finalValues[field]); });
+    var manualFields = FIELDS.filter(function (field) {
+      return (!Array.isArray(options.editedFields) || options.editedFields.indexOf(field) >= 0) &&
+        !same(field, projectedValues[field], finalValues[field]);
+    });
     var manualNoteChanged = options.includeNote === true && !same("note", parsed.note, order.note);
     if (!originalCustomer || normalizedText(originalCustomer) !== normalizedText(finalCustomer)) {
       return { rules: rules, changed: false, message: "得意先が一致しないため、製品修正を共有できません。" };
@@ -208,6 +211,14 @@ var IntakeLearning = (function () {
     var existingIndex = existingMatches.length ? existingMatches[0] : -1;
     if (prior) existingIndex = rules.indexOf(prior);
     prior = existingIndex >= 0 ? rules[existingIndex] : null;
+    if (prior && prior.intakeId !== plain(parsedLearning.ruleIntakeIds)[prior.key]) {
+      var staleField = manualFields.some(function(field) {
+        return !same(field, prior.target[field], projectedValues[field]) && !same(field, prior.target[field], finalValues[field]);
+      });
+      var staleNote = manualNoteChanged && prior.note && !noteAlreadyPresent(parsed.note, prior.note);
+      if (staleField || staleNote) return { rules: rules, changed: false, stale: true,
+        message: "案件は反映しました。別の確認で更新された製品補完を保持しました。" };
+    }
     var note = manualNoteChanged ? noteCorrection(parsed, order, true) : "";
     if (note === null) return { rules: rules, changed: false, message: "備考が長すぎるため、修正を共有できません。" };
     var baseline = prior ? Object.assign({}, prior.source) : source;
@@ -232,6 +243,7 @@ var IntakeLearning = (function () {
       key: key, customer: originalCustomer, source: baseline, target: target,
       fields: fields, updatedAt: bounded(options.updatedAt, 80) || new Date().toISOString(), intakeId: intakeId || ""
     };
+    if (prior && prior.confirmed) rule.confirmed = true;
     if (mergedNote) rule.note = mergedNote;
     if (!fields.length && !mergedNote && prior) {
       var removedKey = rules[existingIndex].key;
@@ -256,7 +268,7 @@ var IntakeLearning = (function () {
   function remember(options) {
     options = plain(options);
     var result = learn(options);
-    if (result.removedKey) return result;
+    if (result.removedKey || result.stale) return result;
     var parsed = plain(options.parsed), original = getOriginal(parsed), order = plain(options.order);
     var source = prepareStable(original), target = prepareStable(order);
     var customer = customerValue(original.customer), finalCustomer = customerValue(order.customer);
@@ -271,12 +283,14 @@ var IntakeLearning = (function () {
     if (!prior && linked.length) return result;
     var intakeId = bounded(options.intakeId, MAX_FIELD);
     if (!intakeId || (prior && prior.intakeId === intakeId && prior.confirmed)) return result;
-    // Another confirmation of unchanged values does not change the revision.
-    if (prior && prior.confirmed && FIELDS.every(function(field) { return same(field, prior.target[field], target.values[field]); })) return result;
+    // A queued projection can contain supplements from a rule that has since
+    // changed or been forgotten. Keep the target built from the raw source,
+    // current rule and this approval's explicit corrections.
+    if (prior && prior.confirmed) return result;
     if (!prior && rules.length >= MAX_RULES) return result;
     var rule = sanitizeRule(Object.assign({}, prior || {
       key: keyFor(customer, source.values), customer: customer, source: source.values, fields: []
-    }, { target: target.values, confirmed: true, intakeId: intakeId,
+    }, { target: prior ? prior.target : target.values, confirmed: true, intakeId: intakeId,
       updatedAt: bounded(options.updatedAt, 80) || new Date().toISOString() }));
     if (!rule) return result;
     var index = rules.findIndex(function(entry) { return entry.key === rule.key; });

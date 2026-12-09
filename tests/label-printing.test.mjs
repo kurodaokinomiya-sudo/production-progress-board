@@ -195,3 +195,97 @@ test("a real label edit blocks the old partially applied print operation and per
   assert.equal(newPrint[0].quantity, changed.quantity);
   assert.equal(h.printLogs().length, 3);
 });
+
+async function sharedLabelFixture() {
+  const h = await sheetsFixture(["apps-script/ProductMaster.gs", "src/intake-duplicates.js"]);
+  const c = h.context;
+  c.loadProductMaster_ = () => [{ productCode: "06-01-01", product: "鋭匙鉗子 ｱﾘｼﾞ", customer: "田中",
+    shape: "直", bladeWidth: "3mm", specLength: "210", material: "西端" }];
+  const base = { customer: "田中", product: "鋭匙鉗子", productCode: "06-01-01", specShape: "直",
+    specLength: "21cm", bladeWidth: "3mm", quantity: 2, labelPrintStatus: "waiting" };
+  const create = (id, overrides = {}) => c.saveJob({ ...base, id, serialNo: id, ...overrides });
+  const settings = () => c.readSettings_();
+  const read = (id) => c.decorateProductJobs_(c.readJobs_().filter((job) => job.id === id), settings())[0];
+  const printItem = (job) => ({ id: job.id, version: job.version, content: c.productLabelSignature_(job) });
+  const change = (job, keywords = ["白銅"]) => c.saveJob({ ...job, productLabelRule: {
+    mode: "manual", keywords, expectedRules: settings().productLabelRules || "{}",
+  } });
+  return { ...h, c, create, settings, read, printItem, change };
+}
+
+test("共有材料表示を変えると別案件の旧ラベルを拒否し、一致する印刷済み案件だけ再印刷に戻す", async () => {
+  const h = await sharedLabelFixture(), { c, create, read, change, printItem } = h;
+  const editor = create("A"), waiting = create("B"), printed = create("C");
+  const otherCustomer = create("D", { customer: "別得意先", labelPrintStatus: "printed" });
+  const otherSpec = create("E", { specShape: "曲", labelPrintStatus: "printed" });
+  const noLabel = create("F", { labelPrintStatus: "not_required" });
+  const archived = create("G", { labelPrintStatus: "printed" });
+  c.setJobArchived({ id: archived.id, version: archived.version, archived: true });
+  const before = c.markLabelsPrinted({ requestId: "prior-print", jobs: [printItem(printed)] })[0];
+  const stale = printItem(waiting);
+  assert.match(stale.content, /ｱﾘｼﾞ/);
+
+  const changed = change(editor);
+  assert.match(printItem(read("B")).content, /白銅/);
+  assert.equal(read("B").version, waiting.version, "waiting row need not be rewritten to reject old content");
+  const writes = h.state.writes;
+  assert.throws(() => c.markLabelsPrinted({ requestId: "stale-batch", jobs: [printItem(read("D")), stale] }), /新しいラベルを印刷/);
+  assert.throws(() => c.markLabelsPrinted({ jobs: [{ id: waiting.id, version: waiting.version }] }), /新しいラベルを印刷/);
+  assert.equal(h.state.writes, writes);
+  const queued = read("C");
+  assert.equal(queued.labelPrintStatus, "reprint");
+  assert.equal(queued.labelPrintedAt, "");
+  assert.equal(queued.version, before.version + 1);
+  assert.deepEqual(Array.from(changed.relatedLabelJobs, (job) => job.id), ["C"]);
+  for (const untouched of [otherCustomer, otherSpec, noLabel]) {
+    assert.equal(read(untouched.id).labelPrintStatus, untouched.labelPrintStatus);
+    assert.equal(read(untouched.id).version, untouched.version);
+  }
+  assert.equal(read("G").labelPrintStatus, "printed");
+  const latest = c.markLabelsPrinted({ requestId: "new-batch", jobs: [printItem(read("B")), printItem(queued)] });
+  assert.deepEqual(Array.from(latest, (job) => job.labelPrintStatus), ["printed", "printed"]);
+});
+
+test("共有材料の変更前に途中失敗した印刷確定は古い内容で再開せず、現行内容を一回ずつ確定する", async () => {
+  const h = await sharedLabelFixture(), { c, create, read, change, printItem } = h;
+  const editor = create("A"), first = create("B"), second = create("C");
+  const request = { requestId: "before-change", jobs: [first, second].map(printItem) };
+  h.state.beforeWrite = ({ name, row }) => {
+    if (name === c.APP.SHEETS.JOBS && row === 4) throw new Error("synthetic second row failure");
+  };
+  assert.throws(() => c.markLabelsPrinted(request), /synthetic second row failure/);
+  h.state.beforeWrite = null;
+  assert.equal(read("B").labelPrintStatus, "printed");
+  assert.equal(read("C").labelPrintStatus, "waiting");
+  change(editor);
+  assert.throws(() => c.markLabelsPrinted(request), /ラベル内容/);
+  assert.equal(read("B").labelPrintStatus, "reprint");
+  assert.equal(read("C").labelPrintStatus, "waiting");
+  const current = { requestId: "after-change", jobs: [read("B"), read("C")].map(printItem) };
+  c.markLabelsPrinted(current);
+  const writes = h.state.writes;
+  c.markLabelsPrinted(current);
+  assert.equal(h.state.writes, writes);
+  const audit = c.readRows_(c.APP.SHEETS.LOG, c.APP.LOG_HEADERS).filter((row) => row.action === "label.print");
+  assert.deepEqual(Array.from(audit, (row) => [row.entityId, JSON.parse(row.detailJson).requestId]),
+    [["B", "before-change"], ["B", "after-change"], ["C", "after-change"]]);
+});
+
+test("取込名から共通の材料表示を作った場合も再印刷になる案件の旧形式セルを保つ", async () => {
+  const h = await sharedLabelFixture(), { c, create, read } = h;
+  const prior = create("LEGACY", { labelPrintStatus: "printed" });
+  const persisted = h.grids.get(c.APP.SHEETS.JOBS)[1];
+  const header = c.APP.JOB_HEADERS;
+  persisted[header.indexOf("quantity")] = "4";
+  persisted[header.indexOf("weldingStatus")] = "";
+  persisted[header.indexOf("stockPlannedQuantity")] = "";
+  const before = persisted.slice();
+  const order = { ...prior, product: "鋭匙鉗子 白銅", serialNo: "FRESH" };
+  c.appendIntake_({ id: "FRESH-INTAKE", sourceType: "text", sourceRef: "fresh-record", parsed: order, status: "pending" });
+  assert.ok(c.approveIntake({ intakeId: "FRESH-INTAKE", order }).id);
+  const after = h.grids.get(c.APP.SHEETS.JOBS)[1];
+  const allowed = new Set(["labelPrintStatus", "labelPrintedAt", "updatedAt", "version"]);
+  header.forEach((name, index) => { if (!allowed.has(name)) assert.equal(after[index], before[index], name); });
+  assert.equal(read("LEGACY").labelPrintStatus, "reprint");
+  assert.match(c.productLabelSignature_(read("LEGACY")), /白銅/);
+});

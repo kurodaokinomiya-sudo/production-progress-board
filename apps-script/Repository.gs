@@ -293,8 +293,10 @@ function normalizeJobInput_(input, existing, normalizationOptions) {
   next.stockPlannedQuantity = typeof FinishedStock !== "undefined"
     ? FinishedStock.normalizePlannedQuantity(input.stockPlannedQuantity === undefined ? (existing ? existing.stockPlannedQuantity : 0) : input.stockPlannedQuantity, next.quantity)
     : Number(input.stockPlannedQuantity === undefined ? (existing ? existing.stockPlannedQuantity : 0) : input.stockPlannedQuantity) || 0;
-  var fulfillment = existing && !existing.archived && !next.archived && shipping === "shipped" && typeof FinishedStock !== "undefined" && typeof readFinishedStockEventsIfPresent_ === "function"
-    ? FinishedStock.fulfillment(next, readFinishedStockEventsIfPresent_()) : null;
+  var stockEvents = normalizationOptions && normalizationOptions.stockEvents || [];
+  if (typeof FinishedStock !== "undefined") FinishedStock.validateJob(next, existing, stockEvents);
+  var fulfillment = existing && !existing.archived && !next.archived && shipping === "shipped" && typeof FinishedStock !== "undefined"
+    ? FinishedStock.fulfillment(next, stockEvents) : null;
   if (fulfillment) {
     if (stages.finish.status === "done") throw new Error("製造不要の受注は最終仕上げを完了にせず、受注履行完了を記録してください。");
     next.completionKind = "stock_fulfillment";
@@ -305,7 +307,6 @@ function normalizeJobInput_(input, existing, normalizationOptions) {
       !existing && normalizationOptions && normalizationOptions.historicalImport === true);
     next.completionKind = "";
   }
-  if (typeof FinishedStock !== "undefined") FinishedStock.validateJob(next, existing, []);
   // Remove the legacy note encoding once the dedicated field is saved, so an
   // explicit productCode clear does not reappear on the next read.
   if (Object.prototype.hasOwnProperty.call(input, "productCode")) {
@@ -404,11 +405,12 @@ function jobForAccess_(job, access) {
 // The job row (including material usage/retry identity) can commit before its
 // separate product-label setting. Repair only that pending side effect, without
 // rewriting the job or replacing a newer editor's setting.
-function finishRetriedJobSave_(input, job) {
+function finishRetriedJobSave_(input, job, rows) {
   // A later save can change the product identity. An old retry must never apply
   // its former label choice to that newer job or its product settings.
   if (Number(job.version) !== Number(input.version || 0) + 1) return decorateJobForResponse_(job);
   var labelRule = null;
+  var relatedLabelJobs = [];
   if (typeof prepareProductLabelRule_ === "function") {
     if (input.productLabelRule !== undefined) {
       var currentRules = (readSettings_() || {}).productLabelRules || "{}";
@@ -418,20 +420,21 @@ function finishRetriedJobSave_(input, job) {
     }
     if (!labelRule) {
       labelRule = prepareProductLabelRule_(input, job, null);
-      if (labelRule) commitProductLabelRule_(labelRule, job);
+      if (labelRule) relatedLabelJobs = commitProductLabelRule_(labelRule, job, rows) || [];
     }
   }
   var response = decorateJobForResponse_(job);
   if (labelRule) response.productLabelRules = labelRule.value;
+  if (relatedLabelJobs.length) response.relatedLabelJobs = relatedLabelJobs;
   return response;
 }
 
-function saveJobUnlocked_(input, processOnlyRow, lockedRows) {
+function saveJobUnlocked_(input, processOnlyRow, lockedRows, intakeApproval) {
   var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS);
-  var rows = lockedRows || readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS);
+  var rows = lockedRows || readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
   if (!processOnlyRow && input.requestId && typeof MaterialInventory !== "undefined") {
     var retriedJob = MaterialInventory.findRequest(rows.map(jobFromRow_), String(input.requestId).trim(), MaterialInventory.jobRequestHash(input));
-    if (retriedJob) return finishRetriedJobSave_(input, retriedJob);
+    if (retriedJob) return finishRetriedJobSave_(input, retriedJob, rows);
   }
   var row = rows.find(function(record) { return String(record.id) === String(input.id || ""); });
   if (!row && input.sourceRef) {
@@ -446,18 +449,15 @@ function saveJobUnlocked_(input, processOnlyRow, lockedRows) {
   if (existing && Number(input.version || 0) !== Number(existing.version || 0)) {
     throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
   }
-  var job = normalizeJobInput_(input, existing);
-  if (typeof FinishedStock !== "undefined" && FinishedStock.needsJobValidation(job, existing)) {
-    var stockEvents = readFinishedStockEventsIfPresent_();
-    FinishedStock.validateJob(job, existing, stockEvents);
-    if (existing && existing.shippingStatus !== "shipped" && job.shippingStatus === "shipped") {
-      var orderBeforeShipment = FinishedStock.snapshot({ jobs: rows.map(jobFromRow_), events: stockEvents }).orders.filter(function(order) { return order.jobId === job.id; })[0];
-      FinishedStock.validateShipmentCompletion(orderBeforeShipment, job);
-    }
+  var stockEvents = typeof FinishedStock !== "undefined" && FinishedStock.needsJobValidation(input, existing) ? readFinishedStockEventsIfPresent_() : null;
+  var job = normalizeJobInput_(input, existing, { stockEvents: stockEvents });
+  if (stockEvents && existing && existing.shippingStatus !== "shipped" && job.shippingStatus === "shipped") {
+    FinishedStock.validateShipmentCompletion(job, existing, rows.map(jobFromRow_), stockEvents);
   }
   if (!processOnlyRow && typeof prepareJobMaterials_ === "function" && typeof MaterialInventory !== "undefined") job.materials = prepareJobMaterials_(existing, job, input);
   var labelRule = !processOnlyRow && typeof prepareProductLabelRule_ === "function" ? prepareProductLabelRule_(input, job, existing) : null;
-  if (labelRule && labelRule.changed && existing && existing.labelPrintStatus === "printed" && job.labelPrintStatus !== "not_required") {
+  if (labelRule && labelRule.changed && existing && existing.labelPrintStatus === "printed" && job.labelPrintStatus === "printed" &&
+      jobsNeedingLabelReprints_([job], labelRule.beforeSettings, Object.assign({}, labelRule.beforeSettings, { productLabelRules: labelRule.value })).length) {
     job.labelPrintStatus = "reprint";
     job.labelPrintedAt = "";
   }
@@ -483,16 +483,19 @@ function saveJobUnlocked_(input, processOnlyRow, lockedRows) {
   var rowNumber = row ? row._rowNumber : sheet.getLastRow() + 1;
   sheet.getRange(rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_(values));
   SpreadsheetApp.flush();
-  if (labelRule) commitProductLabelRule_(labelRule, job);
+  var relatedLabelJobs = labelRule ? commitProductLabelRule_(labelRule, job, rows) || [] : [];
   var settings = typeof decorateProductJobs_ === "function" ? readSettings_() : null;
   var normalizedLegacyFinish = existing && existing.stages.finish.status !== (row.finishStatus || "not_started");
   if (typeof syncPolishingMirrorBestEffort_ === "function" &&
       (normalizedLegacyFinish || typeof polishingMirrorNeedsJobUpdate_ !== "function" || polishingMirrorNeedsJobUpdate_(existing, job))) {
     syncPolishingMirrorBestEffort_(jobsAfterRowUpdates_(rows, [{ rowNumber: rowNumber, values: values[0] }]), settings);
   }
-  appendLog_(existing ? "job.update" : "job.create", "job", job.id, { version: job.version, sourceType: job.sourceType });
+  var detail = { version: job.version, sourceType: job.sourceType };
+  if (intakeApproval) detail.requestId = input.requestId;
+  appendLog_(existing ? "job.update" : "job.create", "job", job.id, detail, intakeApproval && intakeApproval.actor);
   var response = decorateJobForResponse_(job, settings, stockEvents);
   if (labelRule) response.productLabelRules = labelRule.value;
+  if (relatedLabelJobs.length) response.relatedLabelJobs = relatedLabelJobs;
   return response;
 }
 
@@ -518,6 +521,13 @@ function setJobArchived(input) {
     job.archived = validatedJobArchive_(input.archived, job.polishing);
     job.updatedAt = new Date().toISOString();
     job.version = Number(job.version || 1) + 1;
+    if (previous.archived && !job.archived && job.completionKind === "stock_fulfillment") {
+      var reversal = FinishedStock.fulfillmentReversals([job], readFinishedStockEventsIfPresent_())[job.id];
+      if (reversal) {
+        job = FinishedStock.reopenFulfilledJob(job);
+        logStockFulfillmentReopen_(job, reversal, false);
+      }
+    }
     var values = jobToRow_(job);
     sheet.getRange(row._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([values]));
     SpreadsheetApp.flush();
@@ -648,18 +658,24 @@ function markLabelsPrinted(input) {
     var id = String(item && item.id || "");
     if (!id || ids.has(id)) throw new Error("印刷対象の案件を確認してください。");
     ids.add(id);
-    return [id, Number(item.version || 0)];
+    return [id, Number(item.version || 0), item.content || ""];
   }));
   ensureSystem_();
   return withDocumentLock_(function() {
-    requireEditorAccess_();
+    var access = requireEditorAccess_();
     var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS);
     var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
     var now = new Date().toISOString();
-    var updates = requested.map(function(item) {
+    var targets = requested.map(function(item) {
       var row = rows.find(function(record) { return String(record.id) === String(item.id || ""); });
       if (!row) throw new Error("印刷対象の案件が見つかりません。画面を更新してください。");
-      var job = jobFromRow_(row);
+      return row;
+    });
+    var jobs = targets.map(jobFromRow_);
+    if (typeof decorateProductJobs_ === "function") jobs = decorateProductJobs_(jobs, readSettings_());
+    var updates = requested.map(function(item, index) {
+      var row = targets[index];
+      var job = jobs[index];
       var version = Number(item.version || 0);
       // Reuse the row's save metadata so the receipt lands in the same write as
       // the print state. Preserve the existing process receipt keys.
@@ -670,8 +686,11 @@ function markLabelsPrinted(input) {
       }
       var prior = requestId && receipts.labelPrint && receipts.labelPrint.requestId === requestId;
       if (prior && receipts.labelPrint.identity !== identity) throw new Error("同じリクエストIDで異なる印刷対象を登録できません。");
-      if (job.version !== (prior ? version + 1 : version) || prior && job.labelPrintStatus !== "printed") {
+      if (job.archived || job.version !== (prior ? version + 1 : version) || prior && job.labelPrintStatus !== "printed") {
         throw new Error("印刷対象が別の端末で更新されています。画面を更新してラベル内容を確認してください。");
+      }
+      if (typeof productLabelSignature_ === "function" && item.content !== productLabelSignature_(job)) {
+        throw new Error("印刷対象のラベル内容が変更されています。画面を更新して新しいラベルを印刷してください。");
       }
       if (prior) return { rowNumber: row._rowNumber, job: job };
       var fields = { labelPrintStatus: "printed", labelPrintedAt: now, updatedAt: now, version: job.version + 1 };
@@ -687,7 +706,7 @@ function markLabelsPrinted(input) {
       return { rowNumber: row._rowNumber, job: job, values: values };
     });
     var logged = updates.some(function(update) { return !update.values; })
-      ? labelPrintLogIds_(requestId) : new Set();
+      ? loggedRequestEntityIds_("label.print", "job", requestId) : new Set();
     try {
       updates.forEach(function(update) {
         if (update.values) {
@@ -700,16 +719,9 @@ function markLabelsPrinted(input) {
     } finally {
       SpreadsheetApp.flush();
     }
-    var settings = typeof decorateProductJobs_ === "function" ? readSettings_() : null;
-    return updates.map(function(update) { return decorateJobForResponse_(update.job, settings); });
+    if (typeof jobsWithCompletedShipmentQuantities_ === "function") jobs = jobsWithCompletedShipmentQuantities_(jobs);
+    return jobs.map(function(job) { return jobForAccess_(job, access); });
   });
-}
-
-function labelPrintLogIds_(requestId) {
-  return new Set(readRows_(APP.SHEETS.LOG, APP.LOG_HEADERS).filter(function(row) {
-    if (row.action !== "label.print" || row.entityType !== "job") return false;
-    try { return JSON.parse(row.detailJson).requestId === requestId; } catch (error) { return false; }
-  }).map(function(row) { return String(row.entityId); }));
 }
 
 function withDocumentLock_(callback) {
@@ -732,6 +744,7 @@ function readIntake_(options) {
   }).map(function(row) {
     var parsed = {};
     try { parsed = row.parsedJson ? JSON.parse(String(row.parsedJson)) : {}; } catch (error) { parsed = {}; }
+    if (parsed && options.includeRowNumber !== true) delete parsed._approval;
     var item = {
       id: String(row.id || ""), sourceType: String(row.sourceType || ""), sourceRef: String(row.sourceRef || ""),
       receivedAt: normalizeDateTime_(row.receivedAt), sender: String(row.sender || ""), subject: String(row.subject || ""),
@@ -862,7 +875,7 @@ function approveIntake(input) {
   if (!input || !input.intakeId) throw new Error("取込候補を特定できません。");
   var result = approveIntakes({ items: [input] });
   if (result.errors.length) {
-    if (["INTAKE_DUPLICATE", "INTAKE_CHANGED"].indexOf(result.errors[0].code) >= 0) return result.errors[0];
+    if (["INTAKE_DUPLICATE", "INTAKE_CHANGED", "INTAKE_APPROVAL_CONFLICT"].indexOf(result.errors[0].code) >= 0) return result.errors[0];
     throw new Error(result.errors[0].message);
   }
   var saved = result.items[0];
@@ -883,14 +896,15 @@ function approveIntakes(input) {
   if (!requests || !requests.length || requests.length > 100) throw new Error("1〜100件を選択してください。");
 
   return withDocumentLock_(function() {
-    requireEditorAccess_();
+    var access = requireEditorAccess_();
     var intakeItems = readIntake_({ includeRowNumber: true });
     var intakeById = Object.create(null);
     intakeItems.forEach(function(item) { if (!intakeById[item.id]) intakeById[item.id] = item; });
-    var jobs = readJobs_();
+    var jobRows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
+    var jobs = jobRows.map(jobFromRow_);
     var prepared = [];
     var validationErrors = [];
-    var seen = {};
+    var seen = Object.create(null);
 
     requests.forEach(function(request) {
       request = request && typeof request === "object" && !Array.isArray(request) ? request : {};
@@ -901,6 +915,8 @@ function approveIntakes(input) {
       var candidate = intakeById[intakeId];
       var existing = findIntakeApprovalJob_(jobs, intakeId, candidate, intakeItems);
       var candidateStatus = candidate ? String(candidate.status || "pending") : "";
+      var receipt = candidate && candidate.parsed && candidate.parsed._approval;
+      var choices = IntakeDuplicates.approvalChoices(request);
       var message = "";
       var order = null;
 
@@ -915,19 +931,27 @@ function approveIntakes(input) {
       if (candidateStatus === "approved" && !existing) {
         message = message || "反映済みの案件が見つかりません。";
       }
-      if (!message && candidateStatus === "pending" && request.candidateRevision !== undefined &&
+      if (!message && !existing && candidateStatus === "pending" && request.candidateRevision !== undefined &&
           request.candidateRevision !== IntakeDuplicates.reviewRevision(candidate)) {
         validationErrors.push({ intakeId: requestedIntakeId, code: "INTAKE_CHANGED",
           message: "取込候補が更新されました。確認画面を閉じ、最新の候補を開いてください。" });
         return;
       }
-      // 既に案件が存在する行は、書き込み途中で再試行された可能性がある。
-      // 入力を再検証して失敗させると、保存済み案件を返せなくなるため、既存案件を正とする。
-      if (!message && !existing) {
+      var normalized, signature;
+      if (!message) {
         try {
-          order = normalizeBulkIntakeOrder_(intakeId, request.order, candidate);
+          var validated = normalizeBulkIntakeOrder_(intakeId, request.order, candidate);
+          order = validated.order;
+          normalized = validated.normalized;
+          signature = IntakeDuplicates.approvalSignature(order, choices);
         } catch (error) {
           message = bulkApprovalErrorMessage_(error);
+        }
+        var legacyMatch = existing && normalized && JSON.stringify(IntakeDuplicates.approvalContent(normalized)) ===
+          JSON.stringify(IntakeDuplicates.approvalContent(existing));
+        if (existing && (receipt ? receipt.signature !== signature : !legacyMatch)) {
+          validationErrors.push({ intakeId: intakeId, code: "INTAKE_APPROVAL_CONFLICT", message: IntakeDuplicates.approvalConflictMessage });
+          return;
         }
       }
       if (message) validationErrors.push({ intakeId: requestedIntakeId, message: message });
@@ -938,9 +962,11 @@ function approveIntakes(input) {
         candidateStatus: candidateStatus,
         existing: existing,
         order: order,
-        duplicateDecision: request.duplicateDecision,
-        learnProduct: request.learnProduct === true,
-        learnNote: request.learnNote === true
+        normalized: normalized,
+        receipt: existing ? receipt : null,
+        signature: signature,
+        choices: choices,
+        duplicateDecision: request.duplicateDecision
       });
     });
 
@@ -970,28 +996,53 @@ function approveIntakes(input) {
 
     var savedItems = [];
     var runtimeErrors = [];
+    var learning = {};
     prepared.forEach(function(entry) {
       try {
         var job = entry.existing;
         var alreadyApproved = entry.candidateStatus === "approved";
+        var receipt = entry.receipt;
+        var retry = Boolean(receipt);
+        if (alreadyApproved && (!receipt || receipt.audited)) {
+          savedItems.push({ intakeId: entry.intakeId, job: decorateJobForResponse_(job), learningNotice: "" });
+          return;
+        }
+        if (!receipt) {
+          receipt = { signature: entry.signature, actor: access && access.email || "", audited: false };
+          // An older saved job has no record of the original learning choices.
+          if (job) receipt.legacy = true;
+          if (job || !entry.choices.learnProduct) receipt.learningDone = true;
+          if (!job) recordIntakeDuplicateDecision_(entry.candidate, entry.confirmedDuplicate, receipt);
+          else writeIntakeApproval_(entry.candidate, receipt);
+        }
+        var requestId = entry.order.requestId;
         if (!job) {
-          if (entry.confirmedDuplicate || (entry.candidate.parsed && entry.candidate.parsed._duplicateApproval)) {
-            recordIntakeDuplicateDecision_(entry.candidate, entry.confirmedDuplicate);
+          job = saveJobUnlocked_(entry.order, null, jobRows, receipt);
+        } else if (retry && !alreadyApproved && !receipt.legacy) {
+          job = finishRetriedJobSave_(entry.order, job, jobRows);
+          if (!loggedRequestEntityIds_("job.create", "job", requestId).has(job.id)) {
+            appendLog_("job.create", "job", job.id, { version: 1, sourceType: job.sourceType, requestId: requestId }, receipt.actor);
           }
-          job = saveJobUnlocked_(entry.order);
         }
-
-        // approved + existing は完全な再試行なので、候補行・操作履歴も含めて書き込まない。
+        var learningNotice = "";
         if (!alreadyApproved) {
-          // A previous attempt may have saved the job but failed to append the
-          // separate-order audit. Recover that audit before approving the row.
-          ensureIntakeDuplicateLog_(entry.candidate, job, Boolean(entry.existing));
-          var learningNotice = typeof learnIntakeProduct_ === "function" ? learnIntakeProduct_(entry.candidate, job, entry) : "";
+          ensureIntakeDuplicateLog_(entry.candidate, job, Boolean(entry.existing), receipt.legacy ? undefined : requestId, receipt.actor);
+          if (!receipt.learningDone && typeof learnIntakeProduct_ === "function") {
+            learningNotice = learnIntakeProduct_(entry.candidate, entry.normalized, entry.choices, receipt, learning);
+            receipt.learningDone = true;
+            delete receipt.learningPlan;
+            writeIntakeApproval_(entry.candidate, receipt);
+          }
           updateIntakeStatus_(entry.intakeId, "approved", entry.candidate._rowNumber);
-          appendLog_("intake.approve", "intake", entry.intakeId, { jobId: job.id });
         }
-        savedItems.push({ intakeId: entry.intakeId, job: job, learningNotice: alreadyApproved ? "" : learningNotice || "" });
+        if (!retry || !loggedRequestEntityIds_("intake.approve", "intake", requestId).has(entry.intakeKey)) {
+          appendLog_("intake.approve", "intake", entry.intakeId, { jobId: job.id, requestId: requestId }, receipt.actor);
+        }
+        receipt.audited = true;
+        writeIntakeApproval_(entry.candidate, receipt);
+        savedItems.push({ intakeId: entry.intakeId, job: entry.existing ? decorateJobForResponse_(job) : job, learningNotice: learningNotice || "" });
       } catch (error) {
+        delete learning.records;
         runtimeErrors.push({ intakeId: entry.intakeId, message: bulkApprovalErrorMessage_(error) });
       }
     });
@@ -999,8 +1050,7 @@ function approveIntakes(input) {
   });
 }
 
-function recordIntakeDuplicateDecision_(candidate, duplicate) {
-  var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.INTAKE);
+function recordIntakeDuplicateDecision_(candidate, duplicate, receipt) {
   var parsed = candidate.parsed || {};
   if (duplicate) {
     parsed._duplicateApproval = {
@@ -1012,41 +1062,35 @@ function recordIntakeDuplicateDecision_(candidate, duplicate) {
   } else {
     delete parsed._duplicateApproval;
   }
-  sheet.getRange(candidate._rowNumber, APP.INTAKE_HEADERS.indexOf("parsedJson") + 1).setValue(JSON.stringify(parsed));
   candidate.parsed = parsed;
+  writeIntakeApproval_(candidate, receipt);
 }
 
-function ensureIntakeDuplicateLog_(candidate, job, retry) {
+function writeIntakeApproval_(candidate, receipt) {
+  candidate.parsed = candidate.parsed || {};
+  candidate.parsed._approval = receipt;
+  getSpreadsheet_().getSheetByName(APP.SHEETS.INTAKE)
+    .getRange(candidate._rowNumber, APP.INTAKE_HEADERS.indexOf("parsedJson") + 1).setValue(JSON.stringify(candidate.parsed));
+}
+
+function ensureIntakeDuplicateLog_(candidate, job, retry, requestId, actor) {
   var decision = candidate && candidate.parsed && candidate.parsed._duplicateApproval;
   if (!decision || decision.action !== "add_separate" || !decision.signature || !Array.isArray(decision.matches)) return;
   if (retry) {
-    var recorded = readRows_(APP.SHEETS.LOG, APP.LOG_HEADERS).some(function(row) {
+    var recorded = requestId && loggedRequestEntityIds_("intake.add_separate", "intake", requestId).has(String(candidate.id));
+    if (!requestId) recorded = readRows_(APP.SHEETS.LOG, APP.LOG_HEADERS).some(function(row) {
       return String(row.action) === "intake.add_separate" && String(row.entityType) === "intake" && String(row.entityId) === String(candidate.id);
     });
     if (recorded) return;
   }
   appendLog_("intake.add_separate", "intake", candidate.id, {
     jobId: job.id, decision: "add_separate", duplicateSignature: decision.signature,
-    confirmedAt: decision.at, matches: decision.matches
-  });
+    confirmedAt: decision.at, matches: decision.matches, requestId: requestId
+  }, actor);
 }
 
 function normalizeBulkIntakeOrder_(intakeId, input, candidate) {
-  var source = input && typeof input === "object" && !Array.isArray(input) ? input : {};
-  var order = {};
-  Object.keys(source).forEach(function(key) { order[key] = source[key]; });
-  var parsed = candidate && candidate.parsed ? candidate.parsed : {};
-  var external = IntakeDuplicates.identity(parsed);
-  // Order/line identifiers are source metadata even when the edit form does
-  // not expose them. Preserve them through approval and subsequent job edits.
-  order.externalOrderNo = external.externalOrderNo || sanitizeText_(order.externalOrderNo, 240);
-  order.externalLineNo = external.externalLineNo || sanitizeText_(order.externalLineNo, 120);
-
-  // クライアントから渡された案件の識別・状態・履歴は一括取込では採用しない。
-  delete order.id;
-  delete order.version;
-  delete order.createdAt;
-  delete order.updatedAt;
+  var order = IntakeDuplicates.approvalOrder(input, candidate.parsed);
   order.sourceType = "intake";
   order.sourceRef = intakeId;
   order.requestId = "intake-materials:" + intakeId;
@@ -1067,8 +1111,7 @@ function normalizeBulkIntakeOrder_(intakeId, input, candidate) {
     throw new Error("数量を原本と確認し、1以上の整数で入力してください。");
   }
   // 納期・得意先・品名・分類などの共通ルールは通常の案件正規化へ委譲する。
-  normalizeJobInput_(order, null);
-  return order;
+  return { order: order, normalized: normalizeJobInput_(order, null) };
 }
 
 function findIntakeApprovalJob_(jobs, intakeId, candidate, intakeItems) {
@@ -1201,10 +1244,40 @@ function rejectIntake(input) {
   return { ok: true };
 }
 
-function appendLog_(action, entityType, entityId, detail) {
+function loggedRequestEntityIds_(action, entityType, requestId) {
+  var ids = new Set();
+  var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.LOG);
+  var lastRow = sheet ? sheet.getLastRow() : 0;
+  if (lastRow < 2) return ids;
+  var detailColumn = APP.LOG_HEADERS.indexOf("detailJson");
+  var actionColumn = APP.LOG_HEADERS.indexOf("action");
+  var typeColumn = APP.LOG_HEADERS.indexOf("entityType");
+  var idColumn = APP.LOG_HEADERS.indexOf("entityId");
+  var rows = sheet.getRange(2, detailColumn + 1, lastRow - 1, 1)
+    .createTextFinder('"requestId":' + JSON.stringify(requestId)).matchCase(true).findAll()
+    .map(function(range) { return range.getRow(); }).sort(function(a, b) { return a - b; });
+  // Logs for a batch are usually contiguous. Read only the matching runs.
+  for (var i = 0; i < rows.length;) {
+    var start = rows[i++], end = start;
+    while (rows[i] === end + 1) end = rows[i++];
+    sheet.getRange(start, 1, end - start + 1, APP.LOG_HEADERS.length).getValues().forEach(function(row) {
+      if (row[actionColumn] !== action || row[typeColumn] !== entityType) return;
+      try {
+        if (JSON.parse(row[detailColumn]).requestId === requestId) ids.add(String(row[idColumn]));
+      } catch (error) {
+        // Ignore a malformed historical log entry.
+      }
+    });
+  }
+  return ids;
+}
+
+function appendLog_(action, entityType, entityId, detail, actor) {
   var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.LOG);
   if (!sheet) return;
-  var email = "";
-  try { email = requireAppAccess_().email; } catch (error) { email = ""; }
+  var email = actor || "";
+  if (actor === undefined || actor === null) {
+    try { email = requireAppAccess_().email; } catch (error) { email = ""; }
+  }
   sheet.appendRow(sheetValues_([[new Date().toISOString(), action, entityType, entityId, email, JSON.stringify(detail || {})]])[0]);
 }

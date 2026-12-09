@@ -19,7 +19,13 @@ async function mock() {
   const data = c.ui.api.read(); data.jobs = []; data.intake = []; data.finishedStockEvents = []; c.ui.api.write(data);
   const role = value => { c.ui.state.access = { role: value, canEdit: ["owner", "admin", "editor"].includes(value) }; };
   role("editor");
-  return { api: c.ui.api, jobs: () => c.ui.api.read().jobs, role };
+  return { api: c.ui.api, jobs: () => c.ui.api.read().jobs, role,
+    amendStoredJob(id, changes) {
+      const data = c.ui.api.read();
+      Object.assign(data.jobs.find(job => job.id === id), changes);
+      c.ui.api.write(data);
+    },
+  };
 }
 
 async function server() {
@@ -34,7 +40,13 @@ async function server() {
     if (!["owner", "admin", "editor", "worker"].includes(currentRole)) throw new Error("WORKER_REQUIRED: 工程を更新する権限が必要です。");
     return { role: currentRole, email: "fixture@example.invalid", canEdit: currentRole !== "worker", canWork: true };
   };
-  return { ...h, api: h.context, jobs: () => h.context.readJobs_(), role: value => { currentRole = value; } };
+  return { ...h, api: h.context, jobs: () => h.context.readJobs_(), role: value => { currentRole = value; },
+    amendStoredJob(id, changes) {
+      const { APP } = h.context;
+      const row = h.grids.get(APP.SHEETS.JOBS).find(row => row[APP.JOB_HEADERS.indexOf("id")] === id);
+      for (const [field, value] of Object.entries(changes)) row[APP.JOB_HEADERS.indexOf(field)] = value;
+    },
+  };
 }
 
 async function setup(h) {
@@ -49,6 +61,99 @@ async function setup(h) {
 }
 
 for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
+  test(`${name}: active partial and full stock shipments protect customer and serial edits`, async () => {
+    const h = await factory(), a = h.api, { order, ship } = await setup(h);
+    for (const [quantity, version] of [[2, 2], [3, 3]]) {
+      const shipped = await ship(quantity, "2026-10-02", `identity-ship-${version}`, version);
+      const before = JSON.stringify(h.jobs());
+      for (const [field, value] of [["customer", "別の得意先"], ["serialNo", "B-789"], ["customer", "在庫用"]]) {
+        await assert.rejects(async () => a.saveJob({ ...order, [field]: value, requestId: `identity-${field}-${value}` }), /出荷履歴.*取り消/);
+      }
+      assert.equal(JSON.stringify(h.jobs()), before);
+      assert.equal((await a.getFinishedStock()).version, shipped.version);
+      assert.equal(shipped.orders[0].shippedQuantity, version === 2 ? 2 : 5);
+    }
+    const unaffected = await a.saveJob({ ...order, note: "発送後の連絡事項", requestId: "save-note" });
+    assert.equal(unaffected.note, "発送後の連絡事項");
+    const complete = await a.saveJob({ ...unaffected, shippingStatus: "shipped", requestId: "identity-fulfill" });
+    assert.equal(complete.completionKind, "stock_fulfillment");
+  });
+
+  test(`${name}: an already mismatched order cannot schedule, ship or complete against the old destination`, async () => {
+    const h = await factory(), a = h.api, { order, ship } = await setup(h);
+    const shipped = await ship(5, "2026-10-02", "original-shipment", 2);
+    h.amendStoredJob(order.id, { customer: "別の得意先", serialNo: "B-789" });
+    const changed = h.jobs().find(job => job.id === order.id);
+    const conflictSnapshot = await a.getFinishedStock();
+    assert.equal(conflictSnapshot.orders.some(entry => entry.jobId === order.id), false);
+    assert.match(conflictSnapshot.issues.find(entry => entry.jobId === order.id).message, /出荷履歴.*取り消/);
+    assert.equal(conflictSnapshot.products.find(product => product.id === "26001").stockQuantity, 0);
+    assert.equal(conflictSnapshot.version, shipped.version);
+    assert.equal(conflictSnapshot.history.find(event => event.requestId === "original-shipment").customer, order.customer);
+    await assert.rejects(async () => a.saveFinishedStockSchedule({ requestId: "mismatched-schedule", expectedVersion: shipped.version,
+      jobId: order.id, jobVersion: order.version, orderQuantity: 5, stockQuantity: 5, shipmentMode: "split" }), /出荷履歴.*取り消/);
+    await assert.rejects(async () => a.saveJob({ ...changed, shippingStatus: "shipped", requestId: "mismatched-completion" }), /出荷履歴.*取り消/);
+    await assert.rejects(async () => a.saveJobProcess({ id: order.id, version: order.version, stages: order.stages, shippingStatus: "shipped", requestId: "mismatched-process-completion" }), /出荷履歴.*取り消/);
+    await assert.rejects(async () => ship(1, "2026-10-02", "mismatched-shipment", shipped.version), /製品・残数/);
+    assert.equal(h.jobs().find(job => job.id === order.id).version, order.version);
+    assert.equal((await a.getFinishedStock()).version, shipped.version);
+    const corrected = await a.saveJob({ ...changed, customer: order.customer, serialNo: order.serialNo, shippingStatus: "shipped", requestId: "corrected-completion" });
+    assert.equal(corrected.completionKind, "stock_fulfillment");
+    assert.equal(corrected.customerShipmentQuantity, 5);
+  });
+
+  test(`${name}: stock reads, unrelated writes and reload preserve archived fulfillment for undo`, async () => {
+    const h = await factory(), a = h.api, { order, ship } = await setup(h);
+    const shipped = await ship(5, "2026-10-02", "archive-ship", 2);
+    const completed = await a.saveJob({ ...order, shippingStatus: "shipped", requestId: "archive-fulfill" });
+    const removed = await a.setJobArchived({ id: order.id, version: completed.version, archived: true });
+
+    await a.getFinishedStock();
+    await a.openFinishedStock({ requestId: "unrelated-opening", expectedVersion: shipped.version, productId: "26002", quantity: 1, date: "2026-10-02", note: "別製品の合成在庫" });
+    const afterRead = await a.getFinishedStock();
+    const stillArchived = h.jobs().find(job => job.id === order.id);
+    assert.equal(stillArchived.version, removed.version);
+    assert.equal(stillArchived.completedAt, completed.completedAt);
+    assert.equal(stillArchived.completionKind, "stock_fulfillment");
+    assert.equal(stillArchived.archived, true);
+    assert.equal(afterRead.products.find(p => p.id === "26001").stockQuantity, 0);
+    assert.equal(afterRead.history.filter(event => event.action === "reverse").length, 0);
+
+    const restored = await a.setJobArchived({ id: order.id, version: removed.version, archived: false });
+    assert.equal(restored.version, removed.version + 1);
+    assert.equal(restored.completedAt, completed.completedAt);
+    assert.equal(restored.completionKind, "stock_fulfillment");
+    assert.equal(restored.shippingStatus, "shipped");
+    assert.equal(restored.archived, false);
+    if (name === "server") assert.equal(a.readRows_(a.APP.SHEETS.LOG, a.APP.LOG_HEADERS).filter(row => row.action === "job.fulfillment.reopen").length, 0);
+  });
+
+  test(`${name}: a real reversal while archived remains in stock history and reopens the restored order`, async () => {
+    const h = await factory(), a = h.api, { order, ship } = await setup(h);
+    const shipped = await ship(5, "2026-10-02", "archived-reversal-shipment", 2);
+    const done = await a.saveJob({ ...order, shippingStatus: "shipped", requestId: "archive-before-reversal" });
+    const removed = await a.setJobArchived({ id: order.id, version: done.version, archived: true });
+    const shipment = shipped.history.find(event => event.requestId === "archived-reversal-shipment");
+    const reverse = { requestId: "archive-real-reversal", expectedVersion: shipped.version, eventId: shipment.id, date: "2026-10-03", note: "合成取消" };
+    await a.reverseFinishedStock(reverse);
+    const stock = await a.getFinishedStock();
+    assert.equal(stock.products.find(p => p.id === "26001").stockQuantity, 5);
+    assert.equal(stock.orders.length, 0);
+    const stillArchived = h.jobs().find(job => job.id === order.id);
+    assert.equal(stillArchived.version, removed.version);
+    assert.equal(stillArchived.completedAt, done.completedAt);
+
+    const restored = await a.setJobArchived({ id: order.id, version: removed.version, archived: false });
+    assert.equal(restored.version, removed.version + 1);
+    assert.equal(restored.shippingStatus, "not_ready");
+    assert.equal(restored.completionKind, "");
+    assert.equal(restored.completedAt, "");
+    await a.reverseFinishedStock(reverse);
+    assert.equal((await a.getFinishedStock()).orders.find(entry => entry.jobId === order.id).remainingQuantity, 5);
+    assert.equal(h.jobs().find(job => job.id === order.id).version, restored.version);
+    if (name === "server") assert.equal(a.readRows_(a.APP.SHEETS.LOG, a.APP.LOG_HEADERS).filter(row => row.action === "job.fulfillment.reopen").length, 1);
+  });
+
   test(`${name}: manual stock fulfillment preserves manufacturing, uses last shipment day, and cancellation reopens exactly once`, async () => {
     const h = await factory(), a = h.api, { order, ship } = await setup(h);
     const completion = { ...order, shippingStatus: "shipped", requestId: "fulfill" };
@@ -90,20 +195,41 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
   });
 }
 
-test("server repairs automatic reopening after reversal committed but its job write failed", async () => {
-  const h = await server(), a = h.api, { order, ship } = await setup(h);
-  const shipped = await ship(5, "2026-10-02", "ship-all", 2);
-  await a.saveJob({ ...order, shippingStatus: "shipped", requestId: "fulfill" });
-  h.state.beforeWrite = operation => { if (operation.name === a.APP.SHEETS.JOBS) { h.state.beforeWrite = null; throw new Error("reopen write failed"); } };
-  const request = { requestId: "reverse", expectedVersion: shipped.version, eventId: shipped.history.find(e => e.requestId === "ship-all").id, date: "2026-10-03", note: "訂正" };
-  await assert.rejects(async () => a.reverseFinishedStock(request), /reopen write failed/);
-  const repaired = await a.getFinishedStock();
-  assert.equal(h.jobs()[0].shippingStatus, "not_ready");
-  assert.equal(repaired.orders[0].remainingQuantity, 5);
-  assert.equal(repaired.products.find(p => p.id === "26001").stockQuantity, 5);
-  await a.reverseFinishedStock(request);
-  assert.equal((await a.getFinishedStock()).products.find(p => p.id === "26001").stockQuantity, 5);
-});
+for (const [failure, sheet, logAction] of [
+  ["afterWrite", "FINISHED_STOCK"],
+  ["beforeWrite", "LOG", "finished-stock.reverse"],
+  ["afterWrite", "LOG", "finished-stock.reverse"],
+  ["beforeWrite", "LOG", "job.fulfillment.reopen"],
+  ["afterWrite", "LOG", "job.fulfillment.reopen"],
+  ["beforeWrite", "JOBS"],
+  ["afterWrite", "JOBS"],
+]) {
+  test(`server repairs a committed cancellation and its audit after ${failure} on ${logAction || sheet}`, async () => {
+    const h = await server(), a = h.api, { order, ship } = await setup(h);
+    const shipped = await ship(5, "2026-10-02", "ship-all", 2);
+    const done = await a.saveJob({ ...order, shippingStatus: "shipped", requestId: "fulfill" });
+    h.state[failure] = operation => {
+      if (operation.name === a.APP.SHEETS[sheet] && (!logAction || operation.rows[0][a.APP.LOG_HEADERS.indexOf("action")] === logAction)) {
+        h.state[failure] = null;
+        throw new Error("reversal write failed");
+      }
+    };
+    const request = { requestId: "reverse", expectedVersion: shipped.version, eventId: shipped.history.find(e => e.requestId === "ship-all").id, date: "2026-10-03", note: "訂正" };
+    await assert.rejects(async () => a.reverseFinishedStock(request), /reversal write failed/);
+    const repaired = await a.getFinishedStock();
+    assert.equal(h.jobs()[0].shippingStatus, "not_ready");
+    assert.equal(h.jobs()[0].version, done.version + 1);
+    assert.equal(repaired.orders[0].remainingQuantity, 5);
+    assert.equal(repaired.products.find(p => p.id === "26001").stockQuantity, 5);
+    const writes = h.state.writes;
+    await a.reverseFinishedStock(request);
+    assert.equal(h.state.writes, writes, "replayed cancellations do not write an additional row");
+    assert.equal((await a.getFinishedStock()).products.find(p => p.id === "26001").stockQuantity, 5);
+    const audit = a.readRows_(a.APP.SHEETS.LOG, a.APP.LOG_HEADERS).filter(row => JSON.parse(row.detailJson).requestId === request.requestId);
+    assert.deepEqual([...audit.map(row => row.action)], ["finished-stock.reverse", "job.fulfillment.reopen"]);
+    assert.ok(audit.every(row => row.actor === "fixture@example.invalid"), "read repair preserves the cancelling editor in the audit");
+  });
+}
 
 async function manufacturingReady(h, { quantity = 3, stockPlannedQuantity = 0, initialStock = 0, scheduledStock = 2, customer = "検証受注", product = "Tezoe スタンツェ 直・上向" } = {}) {
   const a = h.api;

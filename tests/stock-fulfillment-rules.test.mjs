@@ -57,6 +57,21 @@ test("unlinked or other-job shipments never fulfill the order", () => {
   assert.equal(stock.fulfillment(h.order, h.events), null);
 });
 
+test("legacy shipment references stay valid and missing destination fields cannot justify an edit", () => {
+  const h = fixture(), shipment = h.events.at(-1);
+  delete shipment.serialNo;
+  assert.deepEqual(copy(stock.fulfillment(h.order, h.events)), fulfilled);
+  assert.equal(stock.fulfillment(job({ serialNo: "B-789" }), h.events), null);
+  assert.equal(stock.fulfillment(job({ customer: "別得意先" }), h.events), null);
+  delete shipment.customer;
+  delete shipment.orderRef;
+  assert.deepEqual(copy(stock.fulfillment(h.order, h.events)), fulfilled);
+  assert.doesNotThrow(() => stock.validateJob({ ...h.order, note: "履歴の追記" }, h.order, h.events));
+  for (const edit of [{ serialNo: "B-789" }, { customer: "別得意先" }]) {
+    assert.throws(() => stock.validateJob({ ...h.order, ...edit }, h.order, h.events), /出荷履歴.*取り消/);
+  }
+});
+
 test("reversal removes linked shipment eligibility and a replacement uses its effective shipment date", () => {
   const h = fixture();
   h.mutate("reverse", { eventId: h.events.at(-1).id, date: "2026-10-21", note: "出荷取消" });

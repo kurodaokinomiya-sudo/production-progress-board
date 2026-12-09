@@ -93,12 +93,20 @@
   --color-header-surface: oklch(100.000% 0.00000 0.00);
   --color-working: oklch(44.730% 0.08467 236.16);
   --color-working-ink: oklch(100.000% 0.00000 0.00);
+  --color-attaching: oklch(52% 0.08 210);
+  --color-attaching-ink: oklch(100% 0 0);
+  --color-polishing: oklch(44% 0.13 310);
+  --color-polishing-ink: oklch(100% 0 0);
   --color-dark-section-band: oklch(38.107% 0.04629 240.24);
   --color-dark-section-ink: oklch(92.571% 0.03196 239.37);
   --color-dark-row-alt: oklch(35% 0.034 241);
   --color-dark-header-surface: oklch(28.789% 0.03154 240.01);
   --color-dark-working: oklch(79.009% 0.07633 235.22);
   --color-dark-working-ink: oklch(27.783% 0.04223 239.87);
+  --color-dark-attaching: oklch(69% 0.095 205);
+  --color-dark-attaching-ink: oklch(23% 0.035 220);
+  --color-dark-polishing: oklch(80% 0.12 312);
+  --color-dark-polishing-ink: oklch(25% 0.05 309);
 
   --radius-control: 0.3125rem;
   --radius-dialog: 0.625rem;
@@ -161,6 +169,10 @@ html[data-theme="dark"] {
   --color-header-surface: var(--color-dark-header-surface);
   --color-working: var(--color-dark-working);
   --color-working-ink: var(--color-dark-working-ink);
+  --color-attaching: var(--color-dark-attaching);
+  --color-attaching-ink: var(--color-dark-attaching-ink);
+  --color-polishing: var(--color-dark-polishing);
+  --color-polishing-ink: var(--color-dark-polishing-ink);
   --color-paper: var(--color-dark-paper);
   --color-paper-2: var(--color-dark-paper-2);
   --color-paper-3: var(--color-dark-paper-3);
@@ -200,6 +212,10 @@ html[data-theme="dark"] {
     --color-header-surface: var(--color-dark-header-surface);
     --color-working: var(--color-dark-working);
     --color-working-ink: var(--color-dark-working-ink);
+    --color-attaching: var(--color-dark-attaching);
+    --color-attaching-ink: var(--color-dark-attaching-ink);
+    --color-polishing: var(--color-dark-polishing);
+    --color-polishing-ink: var(--color-dark-polishing-ink);
     --color-paper: var(--color-dark-paper);
     --color-paper-2: var(--color-dark-paper-2);
     --color-paper-3: var(--color-dark-paper-3);

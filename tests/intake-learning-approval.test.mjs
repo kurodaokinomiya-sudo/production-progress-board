@@ -54,7 +54,7 @@ function harness() {
             });
           },
           setValue(value) {
-            if (name === context.APP.SHEETS.INTAKE) {
+            if (name === context.APP.SHEETS.INTAKE && column === context.APP.INTAKE_HEADERS.indexOf("status") + 1) {
               calls.statusWrites += 1;
               if (failStatusWrites > 0) { failStatusWrites -= 1; throw new Error("intake status unavailable"); }
             }
@@ -96,6 +96,9 @@ function harness() {
     getSpreadsheet_: () => ({ getSheetByName: (name) => tables.has(name) ? sheet(name) : null, insertSheet: sheet }),
     ensureSystem_: () => {},
     appendLog_: (action, entityType, entityId, detail) => logs.push({ action, entityType, entityId, detail: copy(detail), locked }),
+    loggedRequestEntityIds_: (action, entityType, requestId) => new Set(logs
+      .filter(log => log.action === action && log.entityType === entityType && log.detail.requestId === requestId)
+      .map(log => log.entityId)),
   });
   const addCandidate = (id, parsed = baseParsed()) => context.withDocumentLock_(() => context.appendIntake_({
     id, sourceType: "text", sourceRef: `paste:${id}`, subject: `注文 ${id}`, originalText: "注文本文",
@@ -261,7 +264,7 @@ test("approving every applied field back to its original value soft-disables the
   assert.equal(disabled.disabled, true);
   assert.equal(disabled.intakeId, candidate.id);
 
-  const retry = h.context.approveIntakes({ items: [{ intakeId: candidate.id, order: {}, learnProduct: true }] });
+  const retry = approve(h, candidate, resetOrder, { learnProduct: true });
   assert.equal(retry.errors.length, 0);
   assert.equal(h.context.readIntake_().find((item) => item.id === candidate.id).status, "approved");
   assert.equal(h.learningRules().length, 0, "a retry after reset must not resurrect the rule");
@@ -292,8 +295,9 @@ test("fully approved retry performs no job, lesson, status, or audit writes", ()
   const first = h.context.approveIntakes({ items: [request] });
   assert.equal(first.errors.length, 0);
   const before = { writes: h.writes.length, jobs: h.calls.savedJobs, statuses: h.calls.statusWrites, logs: h.logs.length };
-  const retry = h.context.approveIntakes({ items: [{ intakeId: candidate.id, order: {}, learnProduct: true, learnNote: true }] });
+  const retry = h.context.approveIntakes({ items: [request] });
   assert.equal(retry.errors.length, 0);
+  assert.equal(h.context.approveIntake({ ...request, learnNote: true }).code, "INTAKE_APPROVAL_CONFLICT");
   assert.deepEqual({ writes: h.writes.length, jobs: h.calls.savedJobs, statuses: h.calls.statusWrites, logs: h.logs.length }, before);
   assert.equal(h.learningRules().length, 1);
 });
@@ -311,7 +315,7 @@ test("failed lesson write leaves the saved job pending and retry repairs exactly
   assert.equal(h.learningRows().length, 1, "only the learning header exists after the failed write");
   assert.equal(h.context.readIntake_()[0].status, "pending");
 
-  const retry = h.context.approveIntakes({ items: [{ intakeId: candidate.id, order: {}, learnProduct: true }] });
+  const retry = h.context.approveIntakes({ items: [request] });
   assert.equal(retry.errors.length, 0);
   assert.equal(h.calls.savedJobs, 1, "retry reuses the saved job");
   assert.equal(h.learningRows().length, 2);
@@ -322,13 +326,16 @@ test("failed lesson write leaves the saved job pending and retry repairs exactly
 test("a stale correction skips the lesson update but still completes approval", () => {
   const h = harness();
   const parsed = baseParsed();
+  const candidate = h.addCandidate("older-correction", parsed);
+  const order = validOrder(parsed, { specShape: "下向" });
+  h.failNextLearningWrite();
+  assert.equal(approve(h, candidate, order, { learnProduct: true }).errors.length, 1);
+  const staleJob = h.context.readJobs_()[0];
   const newerRule = h.context.IntakeLearning.learn({ rules: [], parsed, order: validOrder(parsed, { specShape: "右向" }),
     intakeId: "newer-correction", includeNote: false, updatedAt: "2026-10-14T00:00:00.000Z" }).rule;
   h.context.withDocumentLock_(() => h.context.writeIntakeLearningRule_(newerRule));
-  const candidate = h.addCandidate("older-correction", parsed);
-  const staleJob = h.addJob(candidate.id, validOrder(parsed, { specShape: "下向" }));
   const ruleRowsBefore = h.learningRows().length;
-  const result = approve(h, candidate, validOrder(parsed, { specShape: "下向" }), { learnProduct: true });
+  const result = approve(h, candidate, order, { learnProduct: true });
   assert.equal(result.errors.length, 0);
   assert.equal(result.items[0].job.id, staleJob.id);
   assert.match(result.items[0].learningNotice, /別の確認で更新/);
@@ -370,13 +377,13 @@ test("unchanged memory storage failure is repaired once using the already saved 
   const first = approve(h, candidate, validOrder(parsed), { learnProduct: true });
   assert.equal(first.errors.length, 1);
   assert.equal(h.learningRules().length, 0);
-  const result = approve(h, candidate, {}, { learnProduct: true });
+  const result = approve(h, candidate, validOrder(parsed), { learnProduct: true });
   assert.equal(result.errors.length, 0);
   assert.equal(h.tables.get(h.context.APP.SHEETS.JOBS).length, 2);
   assert.equal(h.learningRules().length, 1);
   assert.equal(h.learningRules()[0].confirmed, true);
   const writes = h.writes.length;
-  assert.equal(approve(h, candidate, {}, { learnProduct: true }).errors.length, 0);
+  assert.equal(approve(h, candidate, validOrder(parsed), { learnProduct: true }).errors.length, 0);
   assert.equal(h.writes.length, writes);
 });
 

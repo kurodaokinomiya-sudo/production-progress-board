@@ -546,6 +546,16 @@
       </form>
     </dialog>
 
+    <dialog class="app-dialog polishing-dialog polishing-history-dialog" id="polishing-history-dialog" aria-labelledby="polishing-history-title" aria-describedby="polishing-history-job">
+      <div class="dialog-shell">
+        <header class="dialog-header"><h2 id="polishing-history-title">研磨記録</h2><button class="icon-button" type="button" data-action="close-polishing-history" aria-label="研磨記録を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
+        <div class="dialog-body">
+          <p id="polishing-history-job" class="polishing-product"></p>
+          <div id="polishing-history-body"></div>
+        </div>
+      </div>
+    </dialog>
+
     <dialog class="app-dialog polishing-dialog" id="polishing-dialog" aria-labelledby="polishing-dialog-title">
       <form class="dialog-shell" id="polishing-form">
         <header class="dialog-header"><div><p class="dialog-kicker" id="polishing-dialog-kicker">研磨屋へ発送</p><h2 id="polishing-dialog-title">研磨に出す</h2></div><button class="icon-button" type="button" data-action="close-polishing-dialog" aria-label="研磨画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>

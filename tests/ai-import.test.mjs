@@ -51,6 +51,7 @@ function harness({ status = 200, reply = response(), confirmed = "true", limit =
   Object.assign(context, {
     ensureSystem_: () => {}, withDocumentLock_: (fn) => fn(), sanitizeText_: (value) => String(value || ""),
     readJobs_: () => [],
+    readRows_: () => [],
     appendIntake_: (value) => { saved.push(value); return value; },
     appendIntakes_: (values) => { saved.push(...values); return values; }, appendLog_: () => {}, SpreadsheetApp: { flush() {} },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (key) => properties.get(key), setProperty: (key, value) => properties.set(key, value) }) },

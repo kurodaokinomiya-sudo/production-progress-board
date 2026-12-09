@@ -202,12 +202,12 @@ try {
   await page.locator('[data-polishing-select-id="SAMPLE-002"]').check();
   await shot('polishing',null,'研磨屋にある製品と戻り日の指定');
   await page.locator('#polishing-filter').selectOption('all');
-  await page.locator('[data-polishing-row="SAMPLE-004"] .polishing-history summary').click();
-  await shot('polishing-history','[data-polishing-row="SAMPLE-004"]','戻り取消と日付編集を履歴から選ぶ');
-  await page.locator('[data-polishing-row="SAMPLE-004"] [data-action="edit-polishing-date"]').first().click();
-  await shot('polishing-date','#polishing-dialog','発送日と戻り日は履歴から訂正');
+  await page.locator('[data-polishing-row="SAMPLE-004"] [data-action="open-polishing-history"]').click();
+  await shot('polishing-history','#polishing-history-dialog','対象行の修正から戻り取消と日付訂正を選ぶ');
+  await page.locator('#polishing-history-dialog [data-action="edit-polishing-date"]').first().click();
+  await shot('polishing-date','#polishing-dialog','対象の発送日や戻り日を訂正');
   await page.keyboard.press('Escape');
-  await page.locator('[data-polishing-row="SAMPLE-002"] .polishing-history summary').click();
+  await page.locator('[data-polishing-row="SAMPLE-002"] [data-action="open-polishing-history"]').click();
   await page.locator('[data-action="cancel-polishing-send"][data-order-id="SAMPLE-002"]').click();
   await shot('polishing-cancel','#polishing-dialog','発送取消の数量と対象を確認');
   await page.keyboard.press('Escape');

@@ -17,9 +17,32 @@ export async function sheetsFixture(extraFiles = []) {
       getLastRow: () => grid.length,
       getLastColumn: () => Math.max(0, ...grid.map(row => row.length)),
       getRange(row, column, height = 1, width = 1) {
-        const values = () => Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => grid[row + r - 1]?.[column + c - 1] ?? ""));
+        const values = () => {
+          state.beforeRead?.({ name, row, column, height, width });
+          return Array.from({ length: height }, (_, r) => Array.from({ length: width }, (_, c) => grid[row + r - 1]?.[column + c - 1] ?? ""));
+        };
         const range = {
+          getRow: () => row,
           getValues: values, getDisplayValues: () => values().map(row => row.map(String)),
+          createTextFinder(search) {
+            let caseSensitive = false;
+            const finder = {
+              matchCase(value) { caseSensitive = value; return finder; },
+              findAll() {
+                state.beforeSearch?.({ name, row, column, height, width, search });
+                const matches = [];
+                const token = caseSensitive ? search : search.toLowerCase();
+                for (let r = row; r < row + height; r += 1) {
+                  for (let c = column; c < column + width; c += 1) {
+                    const value = String(grid[r - 1]?.[c - 1] ?? "");
+                    if ((caseSensitive ? value : value.toLowerCase()).includes(token)) matches.push(result.getRange(r, c));
+                  }
+                }
+                return matches;
+              },
+            };
+            return finder;
+          },
           setValues(rows) {
             state.beforeWrite?.({ name, row, column, rows });
             rows.forEach((cells, r) => {
@@ -40,6 +63,7 @@ export async function sheetsFixture(extraFiles = []) {
             return range;
           },
           setValue(value) { return range.setValues([[value]]); },
+          clearContent() { return range.setValues(Array.from({ length: height }, () => Array(width).fill(""))); },
           setFontWeight() { return range; }, setBackground() { return range; }, setFontColor() { return range; },
         };
         return range;

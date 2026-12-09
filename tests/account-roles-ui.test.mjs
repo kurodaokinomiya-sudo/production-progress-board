@@ -115,7 +115,8 @@ for (const selected of [false, true]) {
     if (!selected) ui.printSelectedLabels();
     await ui.confirmLabelsPrinted(element("#initial-confirmation"), { selected });
     assert.equal(element("#label-print-result").hidden, false);
-    assert.deepEqual(requests[0], { requestId: "label-request-1", jobs: [{ id: "one", version: 2 }, { id: "two", version: 4 }] });
+    const content = JSON.stringify(["鋭匙鉗子", "", "", "", "", "", 4, "2026-04-10"]);
+    assert.deepEqual(requests[0], { requestId: "label-request-1", jobs: [{ id: "one", version: 2, content }, { id: "two", version: 4, content }] });
     await ui.confirmLabelsPrinted(element("#retry-confirmation"));
     assert.deepEqual(requests[1], requests[0]);
     assert.equal(ui.state.labelPrintRequestId, "");

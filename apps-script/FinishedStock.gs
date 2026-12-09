@@ -43,30 +43,53 @@ function appendFinishedStockEvent_(event) {
 }
 
 function getFinishedStock() {
-  var access = requireEditorAccess_();
+  requireEditorAccess_();
   ensureSystem_();
   return withDocumentLock_(function () {
-    access = requireEditorAccess_();
+    requireEditorAccess_();
     var events = readFinishedStockEventsIfPresent_();
-    return FinishedStock.snapshot({ jobs: reconcileStockFulfillments_(readJobs_(), events), events: events });
+    var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
+    return FinishedStock.snapshot({ jobs: reconcileStockFulfillments_(rows, rows.map(jobFromRow_), events), events: events });
   });
 }
 
 // Repairable after an event write whose reply (or subsequent job write) failed.
 // Never reduce/increase stock here: the original reversal event owns that effect.
-function reconcileStockFulfillments_(jobs, events) {
-  return jobs.map(function(job) {
-    if (job.completionKind !== "stock_fulfillment" || job.shippingStatus !== "shipped" || FinishedStock.fulfillment(job, events)) return job;
-    var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS);
-    var row = rows.filter(function(value) { return String(value.id) === job.id; })[0];
-    if (!row) throw new Error("受注の再開対象が見つかりません。");
-    job.shippingStatus = "not_ready"; job.completedAt = ""; job.completionKind = "";
-    job.version += 1; job.updatedAt = new Date().toISOString();
-    getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS).getRange(row._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([jobToRow_(job)]));
+function reconcileStockFulfillments_(rows, jobs, events, loggedEvent) {
+  var reversals = FinishedStock.fulfillmentReversals(jobs, events);
+  return jobs.map(function(job, index) {
+    var reversal = reversals[job.id];
+    if (!reversal) return job;
+    var reopened = FinishedStock.reopenFulfilledJob(job);
+    reopened.version += 1;
+    reopened.updatedAt = new Date().toISOString();
+    logStockFulfillmentReopen_(reopened, reversal, loggedEvent && loggedEvent.id === reversal.id);
+    var values = rows[index]._rawValues.slice();
+    ["shippingStatus", "completedAt", "completionKind", "version", "updatedAt"].forEach(function(field) {
+      values[APP.JOB_HEADERS.indexOf(field)] = reopened[field];
+    });
+    getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS).getRange(rows[index]._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([values]));
     SpreadsheetApp.flush();
-    appendLog_("job.fulfillment.reopen", "job", job.id, { reason: "stock-shipment-reversed", version: job.version });
-    return job;
+    return reopened;
   });
+}
+
+function logFinishedStockEvent_(event, retry) {
+  var action = "finished-stock." + event.action;
+  if (retry && loggedRequestEntityIds_(action, "finished-stock", event.requestId).has(String(event.id))) return;
+  appendLog_(action, "finished-stock", event.id, {
+    requestId: event.requestId, productId: event.productId || "", quantity: event.quantity || 0, eventId: event.eventId || ""
+  }, event.actor);
+}
+
+function logStockFulfillmentReopen_(job, reversal, reversalJustLogged) {
+  if (!reversalJustLogged) {
+    logFinishedStockEvent_(reversal, true);
+    if (loggedRequestEntityIds_("job.fulfillment.reopen", "job", reversal.requestId).has(String(job.id))) return;
+  }
+  // Record the durable reversal's reopening before changing the job. A failed
+  // job write can retry from the reversal without dropping or duplicating this log.
+  appendLog_("job.fulfillment.reopen", "job", job.id, { reason: "stock-shipment-reversed", version: job.version, requestId: reversal.requestId }, reversal.actor);
 }
 
 function receiveFinishedStock(input) {
@@ -104,20 +127,20 @@ function mutateFinishedStock_(action, input) {
   var access = requireEditorAccess_();
   return withDocumentLock_(function () {
     access = requireEditorAccess_();
-    var jobs = readJobs_();
+    var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
+    var jobs = rows.map(jobFromRow_);
     var events = readFinishedStockEventsIfPresent_();
     var result = FinishedStock.prepareMutation(action, input, {
       jobs: jobs, events: events, at: new Date().toISOString(), actor: access.email || "", id: Utilities.getUuid()
     });
     if (result.event) {
       appendFinishedStockEvent_(result.event);
-      appendLog_("finished-stock." + action, "finished-stock", result.event.id, {
-        requestId: result.event.requestId, productId: result.event.productId || "", quantity: result.event.quantity || 0,
-        eventId: result.event.eventId || ""
-      });
+      logFinishedStockEvent_(result.event, false);
+    } else if (result.retry) {
+      logFinishedStockEvent_(result.prior, true);
     }
     if (action === "note") return result.snapshot;
     var committed = result.event ? events.concat([result.event]) : events;
-    return FinishedStock.snapshot({ jobs: reconcileStockFulfillments_(jobs, committed), events: committed });
+    return FinishedStock.snapshot({ jobs: reconcileStockFulfillments_(rows, jobs, committed, result.event), events: committed });
   });
 }

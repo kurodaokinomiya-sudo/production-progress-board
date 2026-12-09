@@ -3,6 +3,8 @@ var POLISHING_HEADERS = Object.freeze([
 ]);
 var POLISHING_LEGACY_HEADERS_ = Object.freeze(["案件ID", "得意先", "品名", "製造番号", "納期", "総数量", "持出し数量", "戻り数量", "研磨屋の数量", "最終仕上げ状態", "最終送付日", "最終返却日"]);
 var POLISHING_MIRROR_REPAIR_PROPERTY = "POLISHING_MIRROR_REPAIR_REQUIRED";
+var POLISHING_MIRROR_DATE_REVISION_PROPERTY = "POLISHING_MIRROR_DATE_REVISION";
+var POLISHING_MIRROR_DATE_REVISION = "2";
 
 function ensurePolishingSheet_(spreadsheet) {
   var sheet = spreadsheet.getSheetByName(APP.SHEETS.POLISHING);
@@ -51,7 +53,13 @@ function ensurePolishingSheet_(spreadsheet) {
 }
 
 function polishingLastEventDate_(job, action) {
-  var history = action === "return" ? polishingActiveReturns_(job.polishing) : normalizePolishing_(job.polishing).history;
+  if (action === "return") {
+    var latest = polishingActiveReturns_(job.polishing).reduce(function(date, event) {
+      return !date || Date.parse(event.at) > Date.parse(date) ? event.at : date;
+    }, "");
+    return polishingJapanDate_(latest);
+  }
+  var history = normalizePolishing_(job.polishing).history;
   for (var i = history.length - 1; i >= 0; i -= 1) {
     if (history[i].action === action) return polishingJapanDate_(history[i].at);
   }
@@ -110,7 +118,8 @@ function syncPolishingMirror_(lockedJobs, lockedSettings) {
 function syncPolishingMirrorBestEffort_(lockedJobs, lockedSettings) {
   try {
     syncPolishingMirror_(lockedJobs, lockedSettings);
-    try { PropertiesService.getScriptProperties().deleteProperty(POLISHING_MIRROR_REPAIR_PROPERTY); } catch (error) {}
+    SpreadsheetApp.flush();
+    try { markPolishingMirrorCurrent_(PropertiesService.getScriptProperties()); } catch (error) {}
     return "";
   } catch (error) {
     try { PropertiesService.getScriptProperties().setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true"); } catch (propertyError) {}
@@ -118,16 +127,30 @@ function syncPolishingMirrorBestEffort_(lockedJobs, lockedSettings) {
   }
 }
 
+function markPolishingMirrorCurrent_(properties) {
+  if (properties.getProperty(POLISHING_MIRROR_DATE_REVISION_PROPERTY) !== POLISHING_MIRROR_DATE_REVISION) {
+    properties.setProperty(POLISHING_MIRROR_DATE_REVISION_PROPERTY, POLISHING_MIRROR_DATE_REVISION);
+  }
+  properties.deleteProperty(POLISHING_MIRROR_REPAIR_PROPERTY);
+}
+
 function repairPolishingMirrorIfNeeded_(alreadyLocked) {
   if (typeof PropertiesService === "undefined") return;
   var properties;
   try { properties = PropertiesService.getScriptProperties(); } catch (error) { return; }
-  if (properties.getProperty(POLISHING_MIRROR_REPAIR_PROPERTY) !== "true") return;
+  function needsRepair() {
+    return properties.getProperty(POLISHING_MIRROR_REPAIR_PROPERTY) === "true" ||
+      properties.getProperty(POLISHING_MIRROR_DATE_REVISION_PROPERTY) !== POLISHING_MIRROR_DATE_REVISION;
+  }
+  if (!needsRepair()) return;
   function repair() {
     // A viewer may repair this derived mirror; a revoked user may not.
     requireAppAccess_();
-    syncPolishingMirror_();
-    properties.deleteProperty(POLISHING_MIRROR_REPAIR_PROPERTY);
+    if (needsRepair()) {
+      syncPolishingMirror_();
+      SpreadsheetApp.flush();
+      markPolishingMirrorCurrent_(properties);
+    }
   }
   try {
     if (alreadyLocked) repair();
@@ -150,11 +173,14 @@ function polishingDateAt_(date) {
   return at.toISOString();
 }
 
-function validatePolishingDates_(history) {
+function validatePolishingDates_(polishing) {
   var daily = Object.create(null), balance = 0;
-  history.forEach(function(event) {
+  var movements = polishing.history.filter(function(event) {
+    return event.action === "send" || event.action === "cancel";
+  }).concat(polishingActiveReturns_(polishing));
+  movements.forEach(function(event) {
     var day = polishingDateKey_(event.at);
-    daily[day] = (daily[day] || 0) + (event.action === "send" || event.action === "undo-return" ? event.quantity : -event.quantity);
+    daily[day] = (daily[day] || 0) + (event.action === "send" ? event.quantity : -event.quantity);
   });
   Object.keys(daily).sort().forEach(function(day) {
     balance += daily[day];
@@ -181,18 +207,19 @@ function savePolishingMovement(input) {
     requireEditorAccess_();
     var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS);
     var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
+    var rowsById = new Map(rows.map(function(row) { return [String(row.id), row]; }));
     var now = new Date().toISOString();
     var columns = {};
     APP.JOB_HEADERS.forEach(function(header, index) { columns[header] = index; });
     var updates = input.items.map(function(item) {
-      var row = rows.find(function(record) { return String(record.id) === item.id; });
+      var row = rowsById.get(item.id);
       if (!row) throw new Error("案件が見つかりません。画面を更新してください。");
       var job = jobFromRow_(row);
       var polishing = normalizePolishing_(job.polishing);
       var prior = polishing.history.find(function(event) { return event.requestId === input.requestId; });
       if (prior) {
         if (prior.action !== input.action || prior.quantity !== item.quantity || (prior.requestedDate || "") !== (input.date || "") || input.action === "undo-return" && prior.returnRequestId !== item.returnRequestId) throw new Error("同じリクエストIDが異なる研磨更新に使われています。");
-        return { rowNumber: row._rowNumber, job: job, idempotent: true };
+        return { job: job, event: prior, previousVersion: item.version };
       }
       if (job.archived) throw new Error("削除済みの案件は研磨更新できません。");
       if (job.shippingStatus === "shipped") throw new Error("出荷済みの案件は研磨更新できません。");
@@ -214,11 +241,11 @@ function savePolishingMovement(input) {
       if (input.action === "send") polishing.sentQuantity += item.quantity;
       if (input.action === "return") polishing.returnedQuantity += item.quantity;
       if (input.action === "cancel") polishing.sentQuantity -= item.quantity;
-      var event = { requestId: input.requestId, action: input.action, quantity: item.quantity, at: movementAt || now };
+      var event = { requestId: input.requestId, action: input.action, quantity: item.quantity, at: movementAt || now, resultVersion: Number(job.version || 1) + 1 };
       if (dated) { event.requestedDate = input.date; event.recordedAt = now; }
       if (input.action === "undo-return") event.returnRequestId = item.returnRequestId;
       polishing.history.push(event);
-      if (dated) validatePolishingDates_(polishing.history);
+      if (dated) validatePolishingDates_(polishing);
       job.polishing = polishing;
       var previousFinishStatus = job.stages.finish.status;
       if (resetFinishing) {
@@ -227,34 +254,49 @@ function savePolishingMovement(input) {
       }
       job.stages.finish.status = attachmentFinishStatus_(job.stages.finish.status, polishing, job.shippingStatus);
       job.updatedAt = now;
-      job.version = Number(job.version || 1) + 1;
+      job.version = event.resultVersion;
       var rawRow = row._rawValues.slice();
       rawRow[columns.polishingJson] = JSON.stringify(polishing);
       rawRow[columns.updatedAt] = now;
       rawRow[columns.version] = job.version;
       if (resetFinishing || job.stages.finish.status !== previousFinishStatus) rawRow[columns.finishStatus] = job.stages.finish.status;
       if (resetFinishing) rawRow[columns.shippingStatus] = job.shippingStatus;
-      return { rowNumber: row._rowNumber, job: job, rawRow: rawRow, idempotent: false };
+      return { rowNumber: row._rowNumber, job: job, event: event, rawRow: rawRow };
     });
     // Every item is fully checked before the first canonical write.
-    updates.forEach(function(update) {
-      if (update.idempotent) return;
-      sheet.getRange(update.rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([update.rawRow]));
-    });
-    SpreadsheetApp.flush();
+    var changedRows = updates.filter(function(update) { return !!update.rawRow; });
+    var properties = PropertiesService.getScriptProperties();
+    if (changedRows.length) {
+      properties.setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true");
+      try {
+        changedRows.forEach(function(update) {
+          sheet.getRange(update.rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([update.rawRow]));
+        });
+      } finally {
+        SpreadsheetApp.flush();
+      }
+    }
     var settings = typeof readSettings_ === "function" ? readSettings_() : {};
-    var changedRows = updates.filter(function(update) { return !update.idempotent; }).map(function(update) {
-      return { rowNumber: update.rowNumber, values: update.rawRow };
-    });
-    var mirrorWarning = syncPolishingMirrorBestEffort_(jobsAfterRowUpdates_(rows, changedRows), settings);
-    updates.forEach(function(update) {
-      if (update.idempotent) return;
-      var item = input.items.filter(function(item) { return item.id === update.job.id; })[0];
-      var detail = { requestId: input.requestId, quantity: item.quantity, version: update.job.version };
-      if (dated) detail.date = input.date;
-      if (input.action === "undo-return") detail.returnRequestId = item.returnRequestId;
-      appendLog_("job.polishing." + input.action, "job", update.job.id, detail);
-    });
+    var mirrorWarning = properties.getProperty(POLISHING_MIRROR_REPAIR_PROPERTY) === "true" ?
+      syncPolishingMirrorBestEffort_(jobsAfterRowUpdates_(rows, changedRows.map(function(update) {
+        return { rowNumber: update.rowNumber, values: update.rawRow };
+      })), settings) : "";
+    var action = "job.polishing." + input.action;
+    var logged = changedRows.length < updates.length ? loggedRequestEntityIds_(action, "job", input.requestId) : new Set();
+    var missingLogs = updates.filter(function(update) { return !logged.has(update.job.id); });
+    if (missingLogs.length) {
+      try {
+        missingLogs.forEach(function(update) {
+          var event = update.event;
+          var detail = { requestId: event.requestId, quantity: event.quantity, version: event.resultVersion || update.previousVersion + 1 };
+          if (event.requestedDate) detail.date = event.requestedDate;
+          if (event.returnRequestId) detail.returnRequestId = event.returnRequestId;
+          appendLog_(action, "job", update.job.id, detail);
+        });
+      } finally {
+        SpreadsheetApp.flush();
+      }
+    }
     var responseJobs = updates.map(function(update) { return update.job; });
     if (typeof decorateProductJobs_ === "function") responseJobs = decorateProductJobs_(responseJobs, settings);
     var response = { jobs: responseJobs };
@@ -280,7 +322,9 @@ function savePolishingEventDate(input) {
     var priorEvent = polishing.history.find(function(event) { return (event.dateEdits || []).some(function(edit) { return edit.requestId === input.requestId; }); });
     var prior = priorEvent && priorEvent.dateEdits.find(function(edit) { return edit.requestId === input.requestId; });
     if (prior && (priorEvent.requestId !== input.eventRequestId || prior.date !== input.date)) throw new Error("同じリクエストIDが異なる研磨日付の更新に使われています。");
+    var edit = prior;
     var updates = [];
+    var properties = PropertiesService.getScriptProperties();
     if (!prior) {
       if (job.archived) throw new Error("削除済みの案件は研磨日付を更新できません。");
       if (job.version !== input.version) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
@@ -288,22 +332,36 @@ function savePolishingEventDate(input) {
       var previousAt = target.at, now = new Date().toISOString();
       target.recordedAt = target.recordedAt || previousAt;
       target.at = at;
-      validatePolishingDates_(polishing.history);
-      target.dateEdits = (target.dateEdits || []).concat([{ requestId: input.requestId, date: input.date, previousAt: previousAt, at: now }]);
+      validatePolishingDates_(polishing);
+      edit = { requestId: input.requestId, date: input.date, previousAt: previousAt, at: now, resultVersion: job.version + 1 };
+      target.dateEdits = (target.dateEdits || []).concat([edit]);
       job.polishing = polishing;
       job.updatedAt = now;
-      job.version += 1;
+      job.version = edit.resultVersion;
       var rawRow = row._rawValues.slice();
       rawRow[APP.JOB_HEADERS.indexOf("polishingJson")] = JSON.stringify(polishing);
       rawRow[APP.JOB_HEADERS.indexOf("updatedAt")] = now;
       rawRow[APP.JOB_HEADERS.indexOf("version")] = job.version;
-      getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS).getRange(row._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([rawRow]));
-      SpreadsheetApp.flush();
+      properties.setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true");
+      try {
+        getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS).getRange(row._rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([rawRow]));
+      } finally {
+        SpreadsheetApp.flush();
+      }
       updates.push({ rowNumber: row._rowNumber, values: rawRow });
-      appendLog_("job.polishing.date", "job", job.id, { requestId: input.requestId, eventRequestId: input.eventRequestId, date: input.date, previousAt: previousAt, version: job.version });
     }
     var settings = typeof readSettings_ === "function" ? readSettings_() : {};
-    var warning = syncPolishingMirrorBestEffort_(jobsAfterRowUpdates_(rows, updates), settings);
+    var warning = properties.getProperty(POLISHING_MIRROR_REPAIR_PROPERTY) === "true" ?
+      syncPolishingMirrorBestEffort_(jobsAfterRowUpdates_(rows, updates), settings) : "";
+    var action = "job.polishing.date";
+    if (!prior || !loggedRequestEntityIds_(action, "job", input.requestId).has(job.id)) {
+      try {
+        appendLog_(action, "job", job.id, { requestId: edit.requestId, eventRequestId: input.eventRequestId,
+          date: edit.date, previousAt: edit.previousAt, version: edit.resultVersion || input.version + 1 });
+      } finally {
+        SpreadsheetApp.flush();
+      }
+    }
     var response = { jobs: typeof decorateProductJobs_ === "function" ? decorateProductJobs_([job], settings) : [job] };
     if (warning) response.mirrorWarning = warning;
     return response;

@@ -13,13 +13,17 @@ function harness() {
   let queue = Promise.resolve();
   const context = vm.createContext({
     Date, Intl, Math, Number, Object, String, Array, RegExp, Set, Map, JSON, URL, structuredClone,
+    FormData: class {
+      constructor(form) { this.entries = Object.entries(form.elements).map(([name, input]) => [name, input.value]); }
+      [Symbol.iterator]() { return this.entries[Symbol.iterator](); }
+    },
     setTimeout, clearTimeout, crypto: webcrypto, window: { crypto: webcrypto },
     navigator: { locks: { request(name, action) { assert.match(name, /intake-approval$/); const result = queue.then(action); queue = result.catch(() => {}); return result; } } },
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
     document: { querySelector: () => null, querySelectorAll: () => [] },
     fetch: async (url, request) => ({ ok: true, json: async () => url === "/api/local/product-metadata" ? { jobs: JSON.parse(request.body).jobs } : {} }),
   });
-  vm.runInContext(`${materials}\n${duplicates}\n${learning}\n${app.slice(0, app.indexOf("async function init()"))}\ndelay = () => Promise.resolve(); globalThis.ui = {api, state, canAccessView};`, context);
+  vm.runInContext(`${materials}\n${duplicates}\n${learning}\n${app.slice(0, app.indexOf("async function init()"))}\ndelay = () => Promise.resolve(); globalThis.ui = {api, state, canAccessView, orderFromForm};`, context);
   const { ui } = context;
   ui.state.access = { email: "editor@example.com", role: "editor", canEdit: true };
   const data = ui.api.read();
@@ -48,6 +52,39 @@ test("local confirmed orders, shared Tezoe stock and dedicated stock survive API
   assert.equal(stock(snapshot.materialInventory, "CK002").stockQuantity, 42);
   assert.equal(stock(snapshot.materialInventory, "TEZOE26002").stockQuantity, -1);
   assert.equal(snapshot.materialInventory.history.filter(event => event.action === "use").length, 3);
+});
+
+test("orders from the form retain material words and material transfers through reopening", async () => {
+  const { api, orderFromForm } = harness();
+  const form = (fields, existing = null, display = "") => ({
+    elements: Object.fromEntries(Object.entries({ ...fields, labelKeywords: display }).map(([name, value]) => [name, { value: String(value), dataset: {} }])),
+    dataset: {}, _productBase: existing?.product || "", _labelKeywordsBase: existing?.productMaster?.labelKeywords?.join("・") || "",
+    querySelector: () => null,
+  });
+  const name = "慈大式 彫骨器";
+  const base = order({ product: name, quantity: 4 });
+  const first = await api.saveJob(orderFromForm(form(base)));
+  assert.equal(stock(await api.getMaterialInventory(), "CK001").stockQuantity, 24);
+  const snapshotFields = () => api.read().jobs.find((job) => job.id === first.id);
+  for (const [material, note] of [["白銅", "修正"], ["アリジ", "全角"], ["ｱﾘｼﾞ", "半角"]]) {
+    const previous = snapshotFields();
+    const payload = orderFromForm(form({ ...base, id: previous.id, version: previous.version, product: `${name} ${material}`, note }, previous));
+    assert.equal(payload.product, `${name} ${material}`);
+    if (material !== "ｱﾘｼﾞ") assert.equal(payload.productLabelRule.keywords.length, 1);
+    await api.saveJob(payload);
+    const inventory = await api.getMaterialInventory();
+    assert.equal(stock(inventory, "CK001").stockQuantity, 28);
+    assert.deepEqual(snapshotFields().materials.allocation, []);
+    assert.equal(inventory.unresolved.length, 1);
+  }
+  const previous = snapshotFields();
+  await api.saveJob(orderFromForm(form({ ...base, id: previous.id, version: previous.version, productCode: "CK011", specShape: "弱弯・上向" }, previous)));
+  const inventory = await api.getMaterialInventory();
+  assert.equal(stock(inventory, "CK001").stockQuantity, 28);
+  assert.equal(stock(inventory, "CK011").stockQuantity, 8);
+  assert.equal(inventory.unresolved.length, 0);
+  assert.deepEqual(snapshotFields().materials.history.map((entry) => [entry.action, entry.materialId, entry.quantity]),
+    [["use", "CK001", 4], ["release", "CK001", 4], ["use", "CK011", 4]]);
 });
 
 test("MockApi excludes weak-bend-down variants without changing stock or persisted material history", async () => {
@@ -139,10 +176,29 @@ test("local receipts and order saves share a lock and retain both mutations", as
   assert.equal(stock(snapshot, "CK001").onOrderQuantity, 6);
   assert.equal(snapshot.orders[0].receivedQuantity, 4);
   assert.equal(snapshot.history.filter(event => event.action === "receive").length, 1);
-  await ui.api.cancelMaterialOrder({ requestId: "cancel", orderId: receipt.orderId, date: "2026-10-21", note: "残数の発注取消" });
+  const { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity } = snapshot.orders[0];
+  await ui.api.cancelMaterialOrder({
+    requestId: "cancel", orderId: receipt.orderId, date: "2026-10-21", note: "残数の発注取消",
+    expectedOrder: { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity },
+  });
   const adjusted = await ui.api.adjustMaterialStock({ requestId: "adjust", materialId: "CK001", date: "2026-10-21", quantity: -1, note: "棚卸差異" });
   assert.equal(stock(adjusted, "CK001").stockQuantity, 28);
   assert.equal(stock(adjusted, "CK001").onOrderQuantity, 0);
+});
+
+test("local material cancellation rejects conflicting snapshots and deduplicates an unchanged retry", async () => {
+  const ui = harness();
+  const original = (await ui.api.saveMaterialOrder({ requestId: "cancel-purchase", materialId: "CK001", orderDate: "2026-11-01", expectedDate: "2026-11-20", quantity: 10 })).orders[0];
+  const cancel = { requestId: "cancel-updated-purchase", orderId: original.id, date: "2026-11-20", note: "残数の発注取消" };
+  const expectedOrder = ({ revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity }) =>
+    ({ revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity });
+  const updated = (await ui.api.updateMaterialOrder({ requestId: "cancel-purchase-edit", orderId: original.id, quantity: 30, expectedDate: original.expectedDate, expectedRevision: original.revision })).orders[0];
+  await assert.rejects(ui.api.cancelMaterialOrder({ ...cancel, expectedOrder: expectedOrder(original) }), /別の端末で.*発注残30/);
+  const confirmed = { ...cancel, expectedOrder: expectedOrder(updated) };
+  await ui.api.cancelMaterialOrder(confirmed);
+  const readback = await ui.api.cancelMaterialOrder(confirmed);
+  assert.equal(readback.orders[0].canceledQuantity, 30);
+  assert.equal(readback.history.filter(event => event.action === "cancel").length, 1);
 });
 
 test("local purchase changes, over-receipts and per-material notes persist with distinct effects", async () => {

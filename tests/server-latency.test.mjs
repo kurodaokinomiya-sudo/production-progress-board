@@ -37,6 +37,19 @@ function harness() {
             calls.reads.push({ name, row, height, mode: "display", locked: lock.held });
             return values().map(cells => cells.map(value => String(value)));
           },
+          createTextFinder(query) {
+            let exactCase = false;
+            return {
+              matchCase(value) { exactCase = value; return this; },
+              findAll() {
+                const needle = exactCase ? query : query.toLowerCase();
+                return values().flatMap((cells, index) => cells.some(value => {
+                  const text = String(value);
+                  return (exactCase ? text : text.toLowerCase()).includes(needle);
+                }) ? [{ getRow: () => row + index }] : []);
+              },
+            };
+          },
           setValues(rows) {
             if (name === "工程管理_研磨" && row > 1 && state.mirrorFailure) throw new Error("mirror unavailable");
             calls.writes.push({ name, row, height: rows.length, locked: lock.held });
@@ -86,6 +99,8 @@ function harness() {
     Utilities: { getUuid: () => "new-job", formatDate: date => new Date(date).toISOString().slice(0, 10) },
   });
   vm.runInContext(sources.join("\n"), context);
+  // Steady-state workloads start on a workbook with the current mirror format.
+  properties.set(context.POLISHING_MIRROR_DATE_REVISION_PROPERTY, context.POLISHING_MIRROR_DATE_REVISION);
   const app = context.APP;
   for (const [name, headers] of [
     [app.SHEETS.JOBS, app.JOB_HEADERS], [app.SHEETS.SETTINGS, app.SETTING_HEADERS],
@@ -93,7 +108,11 @@ function harness() {
     [app.SHEETS.LEARNING, app.LEARNING_HEADERS], [app.SHEETS.POLISHING, context.POLISHING_HEADERS],
   ]) grids.set(name, [[...headers]]);
   grids.get(app.SHEETS.SETTINGS).push(...Object.entries(app.DEFAULTS).map(([key, value]) => [key, value, ""]));
-  context.appendLog_ = (...entry) => { calls.logs.push({ entry, locked: lock.held }); };
+  context.appendLog_ = (...entry) => {
+    calls.logs.push({ entry, locked: lock.held });
+    const [action, type, id, detail] = entry;
+    grids.get(app.SHEETS.LOG).push([timestamp, action, type, id, "fixture@example.invalid", JSON.stringify(detail || {})]);
+  };
   context.decorateProductJobs_ = jobs => {
     calls.decorated.push(jobs.map(job => job.id));
     return jobs.map(job => Object.assign(job, { productMaster: { classCode: "A", material: "試験材料" } }));
@@ -323,6 +342,36 @@ test("jobs scope includes historical jobs, retries polishing mirror repair, and 
   h.state.role = "worker";
   assert.equal(h.context.getSnapshot({ scope: "jobs", includeMaterials: true }).materialInventory, null);
   assert.equal(materialReads, 1);
+});
+
+test("an older polishing date mirror is corrected once without changing the source jobs or later snapshot budgets", () => {
+  const h = harness();
+  h.seed([h.job("RESTORE-DATE", { quantity: 4, polishing: { sentQuantity: 4, returnedQuantity: 4, history: [
+    { requestId: "dispatch", action: "send", quantity: 4, at: "2026-11-20T00:00:00.000Z" },
+    { requestId: "return-last-business-day", action: "return", quantity: 2, at: "2026-11-30T00:00:00.000Z" },
+    { requestId: "return-entered-last", action: "return", quantity: 2, at: "2026-11-26T00:00:00.000Z" },
+  ] } })]);
+  h.context.syncPolishingMirror_();
+  const mirror = h.grids.get(h.app.SHEETS.POLISHING), dateColumn = h.context.POLISHING_HEADERS.indexOf("最終返却日");
+  mirror[1][dateColumn] = "2026-11-26";
+  h.properties.delete(h.context.POLISHING_MIRROR_DATE_REVISION_PROPERTY);
+  h.reset();
+  const sourceBefore = JSON.stringify(h.grids.get(h.app.SHEETS.JOBS));
+
+  h.context.getSnapshot({ scope: "orders" });
+  assert.equal(mirror[1][dateColumn], "2026-11-26", "first paint leaves the one-time repair to the full job sync");
+  const snapshot = h.context.getSnapshot({ scope: "jobs" });
+  assert.equal(snapshot.jobs[0].version, 1);
+  assert.equal(mirror[1][dateColumn], "2026-11-30");
+  assert.equal(JSON.stringify(h.grids.get(h.app.SHEETS.JOBS)), sourceBefore);
+  assert.equal(h.properties.get(h.context.POLISHING_MIRROR_DATE_REVISION_PROPERTY), h.context.POLISHING_MIRROR_DATE_REVISION);
+  assert.equal(h.calls.writes.filter(call => call.name === h.app.SHEETS.POLISHING && call.locked).length, 1);
+
+  h.reset();
+  h.context.getSnapshot({ scope: "jobs" });
+  assert.equal(h.dataReads(h.app.SHEETS.JOBS).length, 1);
+  assert.equal(h.dataReads(h.app.SHEETS.SETTINGS).length, 1);
+  assert.equal(h.calls.writes.length, 0);
 });
 
 test("deferred intake snapshot reads pending entries and AI status only for editors", () => {

@@ -262,21 +262,57 @@ var FinishedStock = (function () {
         if (FinishedStockOrders.isShipmentSchedule(event) && event.jobId === jobId) { schedule = event; capturedQuantity = events[index].orderQuantity; }
       });
       if (!schedule || schedule.productId !== product.id || quantity(capturedQuantity) <= 0) return null;
-      var shipped = 0, date = "", invalidProduct = false;
-      state.activeShipments.forEach(function (source) {
-        var event = state.byId[source.id];
-        if (event.orderJobId !== jobId) return;
-        if (event.productId !== product.id) { invalidProduct = true; return; }
+      var shipments = state.activeShipments.filter(function(event) { return event.orderJobId === jobId; });
+      if (shipments.some(function(event) { return !FinishedStockOrders.shipmentMatches(event, job, product.id); })) return null;
+      var shipped = 0, date = "";
+      shipments.forEach(function (event) {
         shipped += event.quantity;
         if (event.date > date) date = event.date;
       });
-      if (invalidProduct || !date || shipped !== schedule.orderQuantity) return null;
+      if (!date || shipped !== schedule.orderQuantity) return null;
       return { date: date, orderQuantity: schedule.orderQuantity, shippedQuantity: shipped, productId: product.id };
     } catch (error) {
       return null;
     }
   }
-  function validateShipmentCompletion(order, job) {
+  function fulfillmentReversals(jobs, events) {
+    var result = Object.create(null);
+    var eligible = jobs.filter(function(job) {
+      return !job.archived && job.shippingStatus === "shipped" && job.completionKind === "stock_fulfillment";
+    });
+    if (!eligible.length || !events.some(function(event) { return event.action === "reverse"; })) return result;
+    var state = normalizeEvents(events), orders = Object.create(null);
+    eligible.forEach(function(job) { orders[job.id] = { schedule: null, shipped: 0, reversal: null }; });
+    state.events.forEach(function(event) {
+      if (orders[event.jobId] && FinishedStockOrders.isShipmentSchedule(event)) orders[event.jobId].schedule = event;
+    });
+    state.events.forEach(function(event) {
+      if (event.action !== "ship" && event.action !== "reverse") return;
+      var shipment = event.action === "ship" ? event : state.byId[event.eventId];
+      var order = orders[shipment.orderJobId], schedule = order && order.schedule;
+      if (shipment.action !== "ship" || !schedule || !schedule.orderQuantity || shipment.productId !== schedule.productId) return;
+      var wasFulfilled = order.shipped >= schedule.orderQuantity;
+      order.shipped += event.action === "ship" ? shipment.quantity : -shipment.quantity;
+      if (order.shipped >= schedule.orderQuantity) order.reversal = null;
+      else if (wasFulfilled) order.reversal = event;
+    });
+    // A canceled shipment must account for the missing quantity. A mismatch
+    // in the customer's current fields is not evidence of a reversal.
+    eligible.forEach(function(job) {
+      if (orders[job.id].reversal) result[job.id] = orders[job.id].reversal;
+    });
+    return result;
+  }
+  function reopenFulfilledJob(job) {
+    var reopened = Object.assign({}, job, { shippingStatus: "not_ready", completedAt: "", completionKind: "" });
+    delete reopened.customerShipmentQuantity;
+    return reopened;
+  }
+  function validateShipmentCompletion(job, previous, jobs, events) {
+    // Check the destination that is being saved, even when it corrects old
+    // data. Preserve the prior manufacturing demand for unscheduled orders.
+    var pending = Object.assign({}, job, { shippingStatus: previous.shippingStatus, quantity: previous.quantity, stockPlannedQuantity: previous.stockPlannedQuantity });
+    var order = snapshot({ jobs: jobs.map(function(entry) { return entry.id === pending.id ? pending : entry; }), events: events }).orders.find(function(entry) { return entry.jobId === pending.id; });
     if (!order) return;
     // Allocation measures stock currently on hand. A saved shipment target
     // remains due even when no lot is available to reserve against it.
@@ -343,14 +379,16 @@ var FinishedStock = (function () {
     var shipped = shipments.reduce(function (sum, event) { return sum + event.quantity; }, 0);
     var schedules = state.events.filter(function (event) { return jobId && FinishedStockOrders.isShipmentSchedule(event) && event.jobId === jobId; });
     var schedule = schedules[schedules.length - 1];
-    if (schedule && schedule.orderQuantity > 0) {
-      var scheduledIdentity = productFor(job);
-      if (!scheduledIdentity || scheduledIdentity.id !== schedule.productId) fail("出荷予定を設定済みの受注の製品は変更できません。注文数量を0にして予定を解除してから変更してください。");
-    }
+    var reopeningAsSaved = previous && previous.shippingStatus === "shipped" && job.shippingStatus !== "shipped" &&
+      ["customer", "serialNo", "productCode", "product", "specLength", "specShape", "bladeWidth", "quantity", "stockPlannedQuantity"].every(function(field) { return text(previous[field]) === text(job[field]); });
     if (shipped) {
       var identity = productFor(job);
-      if (!identity || shipments.some(function (event) { return event.productId !== identity.id; })) fail("在庫から出荷済みの受注の製品は変更できません。");
+      if (!reopeningAsSaved && (!identity || shipments.some(function (event) { return !FinishedStockOrders.shipmentMatches(event, job, identity.id, previous); }))) fail(FinishedStockOrders.SHIPMENT_IDENTITY_ISSUE);
       if ((schedule && schedule.orderQuantity !== undefined ? schedule.orderQuantity : Number(job.quantity || 0) - quantity) < shipped) fail("注文分を在庫から出荷済みの数量より少なくできません。");
+    }
+    if (schedule && schedule.orderQuantity > 0 && !reopeningAsSaved) {
+      var scheduledIdentity = productFor(job);
+      if (!scheduledIdentity || scheduledIdentity.id !== schedule.productId) fail("出荷予定を設定済みの受注の製品は変更できません。注文数量を0にして予定を解除してから変更してください。");
     }
     return quantity;
   }
@@ -377,7 +415,7 @@ var FinishedStock = (function () {
     var state = normalizeEvents(options.events || []), requestHash = hash(requestContent(action, input)), prior = state.requests[requestId];
     if (prior) {
       if (prior.requestHash !== requestHash) fail("同じリクエストIDで異なる内容は保存できません。");
-      return { event: null, snapshot: snapshot({ jobs: options.jobs || [], events: options.events || [] }), retry: true };
+      return { event: null, snapshot: snapshot({ jobs: options.jobs || [], events: options.events || [] }), retry: true, prior: prior };
     }
     if (action === "note") {
       var previousNote = state.productNotes[text(input.productId)];
@@ -399,7 +437,9 @@ var FinishedStock = (function () {
       if (Number(scheduledJob.version || 0) !== Number(input.jobVersion)) fail("案件が別の端末で更新されています。画面を更新してください。");
       var scheduledProduct = productFor(scheduledJob);
       if (!scheduledProduct) fail("Tezoe製品の受注を選択してください。");
-      var shippedAlready = state.activeShipments.filter(function (entry) { return entry.orderJobId === scheduledJob.id; }).reduce(function (sum, entry) { return sum + entry.quantity; }, 0);
+      var shipments = state.activeShipments.filter(function (entry) { return entry.orderJobId === scheduledJob.id; });
+      if (shipments.some(function(entry) { return !FinishedStockOrders.shipmentMatches(entry, scheduledJob, scheduledProduct.id); })) fail(FinishedStockOrders.SHIPMENT_IDENTITY_ISSUE);
+      var shippedAlready = shipments.reduce(function (sum, entry) { return sum + entry.quantity; }, 0);
       var scheduleValues = input;
       if (completionOnly) {
         if (typeof input.completionDate !== "string") fail("製造の完成予定日を確認してください。");
@@ -471,6 +511,7 @@ var FinishedStock = (function () {
       event.customer = text(input.customer).slice(0, 160); event.orderRef = text(input.orderRef).slice(0, 240); event.purpose = input.purpose;
       if (linkedOrder) {
         event.customer = linkedOrder.customer; event.orderRef = text(linkedOrder.serialNo || orderJobId);
+        event.serialNo = text(linkedOrder.serialNo);
       }
       if (!event.customer || !event.orderRef || ["sale", "demo"].indexOf(event.purpose) < 0) fail("得意先・注文番号・出荷目的を入力してください。");
       var eligible = state.lots.filter(function (lot) { return lot.productId === shipProduct.id && lot.remainingQuantity > 0; }).sort(function (a, b) { return a.date.localeCompare(b.date) || a.at.localeCompare(b.at) || a.id.localeCompare(b.id); });
@@ -504,5 +545,5 @@ var FinishedStock = (function () {
     var resultSnapshot = snapshot({ jobs: options.jobs || [], events: candidateEvents });
     return { event: event, snapshot: resultSnapshot, retry: false };
   }
-  return { CATALOG: catalog(), catalog: catalog, snapshot: snapshot, prepareMutation: prepareMutation, normalizePlannedQuantity: normalizePlannedQuantity, needsJobValidation: needsJobValidation, validateJob: validateJob, validateShipmentCompletion: validateShipmentCompletion, productFor: productFor, fulfillment: fulfillment, hash: hash };
+  return { CATALOG: catalog(), catalog: catalog, snapshot: snapshot, prepareMutation: prepareMutation, normalizePlannedQuantity: normalizePlannedQuantity, needsJobValidation: needsJobValidation, validateJob: validateJob, validateShipmentCompletion: validateShipmentCompletion, productFor: productFor, fulfillment: fulfillment, fulfillmentReversals: fulfillmentReversals, reopenFulfilledJob: reopenFulfilledJob, hash: hash };
 }());

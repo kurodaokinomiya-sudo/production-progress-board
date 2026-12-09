@@ -54,7 +54,7 @@ function harness() {
       return { ok: true, json: async () => parsed };
     },
   });
-  vm.runInContext(`${duplicatesSource}\n${source.slice(0, source.indexOf("async function init()"))}\nglobalThis.ui = { api, MockApi };`, context);
+  vm.runInContext(`${duplicatesSource}\n${source.slice(0, source.indexOf("async function init()"))}\nstate.access = { role: "editor", canEdit: true };\nglobalThis.ui = { api, MockApi, state };`, context);
   context.delay = async () => {};
   const api = context.ui.api;
   let nextId = 0;
@@ -187,7 +187,7 @@ test("明示した追加注文を一度だけ記録し、通信再試行・二�
   const preview = await h.api.approveIntake(h.request(candidate));
   const input = h.request(candidate, candidate.parsed, { action: "add_separate", signature: preview.duplicateSignature });
   const [saved, doublePressed] = await Promise.all([h.api.approveIntake(input), h.api.approveIntake(input)]);
-  const retried = await h.api.approveIntake({ intakeId: candidate.id, order: {} });
+  const retried = await h.api.approveIntake(h.request(candidate));
   assert.equal(saved.id, doublePressed.id);
   assert.equal(saved.id, retried.id);
   assert.equal(h.api.read().jobs.length, 2);
@@ -242,7 +242,7 @@ test("案件だけ保存済みの部分失敗を再試行しても別注文追�
   const partiallySaved = h.addCandidate();
   const existing = h.addJob(order(), { sourceType: "intake", sourceRef: partiallySaved.id });
   const remaining = h.addCandidate(order({ serialNo: "DUP-102" }));
-  const result = await h.api.approveIntakes({ items: [h.request(partiallySaved, {}), h.request(remaining)] });
+  const result = await h.api.approveIntakes({ items: [h.request(partiallySaved), h.request(remaining)] });
   assert.equal(result.errors.length, 0);
   assert.equal(result.items[0].job.id, existing.id);
   assert.equal(h.api.read().jobs.length, 2);

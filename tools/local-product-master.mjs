@@ -16,10 +16,17 @@ export async function localProductMetadata(input) {
   const context = await getRuntime();
   const settings = { ...input.settings };
   let labelRule;
+  context.readSettings_ = () => settings;
   if (input.labelRuleRequest) {
-    context.readSettings_ = () => settings;
     labelRule = context.prepareProductLabelRule_(input.labelRuleRequest, input.jobs[0], input.existingJob || null);
     if (labelRule) settings.productLabelRules = labelRule.value;
   }
-  return { jobs: context.decorateProductJobs_(input.jobs, settings), productMasterStatus: context.getProductMasterStatus_(), ...(labelRule ? {productLabelRules:labelRule.value,labelRuleChanged:labelRule.changed} : {}) };
+  for (const job of Array.isArray(input.intakeLabelJobs) ? input.intakeLabelJobs.slice(0, 100) : []) {
+    const prepared = context.prepareProductLabelRule_({}, job, null);
+    if (!prepared?.changed) continue;
+    labelRule = prepared;
+    settings.productLabelRules = prepared.value;
+  }
+  const labelReprints = labelRule?.changed ? context.jobsNeedingLabelReprints_(input.jobs, input.settings, settings).map((job) => job.id) : [];
+  return { jobs: context.decorateProductJobs_(input.jobs, settings), productMasterStatus: context.getProductMasterStatus_(), ...(labelRule ? {productLabelRules:labelRule.value,labelReprints} : {}) };
 }
