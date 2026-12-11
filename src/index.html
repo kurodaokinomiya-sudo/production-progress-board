@@ -97,8 +97,11 @@
           <button class="nav-item" type="button" data-view="castingStock" data-work-only hidden>
             <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>鋳物在庫</span>
           </button>
+          <button class="nav-item" type="button" data-view="colorTailStock" hidden>
+            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>色しっぽ・パイプ在庫</span>
+          </button>
           <button class="nav-item" type="button" data-view="finishedStock" data-edit-only hidden>
-            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>Tezoe製品在庫</span>
+            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>在庫管理</span>
           </button>
           <button class="nav-item" type="button" data-view="intake">
             <svg aria-hidden="true"><use href="#icon-inbox"></use></svg><span>取込キュー</span>
@@ -307,56 +310,93 @@
         </div>
       </section>
 
-      <section class="view finished-stock-view" data-view-panel="finishedStock" aria-labelledby="finished-stock-title" hidden>
+      <section class="view material-view color-tail-stock-view" data-view-panel="colorTailStock" aria-labelledby="color-tail-stock-title" hidden>
         <div class="page-heading material-heading">
-          <div><p class="date-line">完成品の在庫・入庫予定・出荷元の記録</p><h1 id="finished-stock-title">Tezoe 製品在庫</h1></div>
-          <div class="material-actions"><button class="button button-secondary" type="button" data-stock-action="refresh">更新</button><button class="button button-primary" type="button" data-stock-action="opening">手元の在庫を追加</button></div>
-        </div>
-        <p id="finished-stock-status" class="material-status" role="status" aria-live="polite"></p>
-        <section class="panel material-panel" aria-labelledby="finished-stock-overview-title">
-          <div class="material-section-heading"><h2 id="finished-stock-overview-title">種類ごとの在庫と見込</h2><span>単位：丁</span></div>
-          <div class="finished-stock-toolbar"><label class="field"><span>在庫見込の基準日</span><input id="finished-stock-asof" type="date" required></label><p>確定した受注を自動表示し、現在庫は受注順に確保します。出荷後の残数と、生産・出荷予定を加味した見込を確認できます。</p></div>
-          <div class="material-table-wrap" tabindex="0" role="region" aria-label="Tezoe製品の種類別在庫と見込。横にスクロールできます">
-            <table class="material-table finished-stock-table finished-stock-overview-table">
-              <colgroup>
-                <col class="stock-col-product">
-                <col class="stock-col-current">
-                <col class="stock-col-backlog">
-                <col class="stock-col-reserved">
-                <col class="stock-col-available">
-                <col class="stock-col-scheduled" span="2">
-                <col class="stock-col-forecast">
-                <col class="stock-col-action">
-                <col class="stock-col-note">
-              </colgroup>
-              <thead><tr><th scope="col">製品番号・品名</th><th scope="col" class="material-number">現在庫<small>実在庫</small></th><th scope="col" class="material-number">受注残</th><th scope="col" class="material-number">確保済<small>現在庫から</small></th><th scope="col" class="material-number">出荷後の<wbr>残数<small>新規に使える<wbr>数量</small></th><th scope="col" class="material-number">完成予定数<small>基準日まで</small></th><th scope="col" class="material-number">出荷予定数<small>基準日まで</small></th><th scope="col" class="material-number">使える<wbr>在庫見込<small>基準日時点</small></th><th scope="col">操作</th><th scope="col">備考</th></tr></thead>
-              <tbody id="finished-stock-rows"></tbody>
-            </table>
+          <h1 id="color-tail-stock-title">色しっぽ・パイプ在庫</h1>
+          <div class="material-actions">
+            <button class="button button-secondary" type="button" data-color-tail-action="refresh">更新</button>
+            <button class="button button-secondary" type="button" data-color-tail-action="history" hidden>全体の履歴</button>
+            <button class="button button-primary" type="button" data-color-tail-action="start" hidden>開始在庫を登録</button>
           </div>
-          <p class="finished-stock-footnote">残数見込＝現在庫＋基準日までの生産完了予定－基準日までの出荷予定。「使える在庫見込」は、さらに後日の受注分も確保して差し引きます。負数は不足です。出荷日未定分は差し引き、完成日未定の生産は含めません。予定日は過ぎても自動入出庫しません。</p>
+        </div>
+        <p id="color-tail-stock-status" class="material-status" role="status" aria-live="polite"></p>
+        <div id="color-tail-stock-content"></div>
+      </section>
+
+      <section class="view finished-stock-view" data-view-panel="finishedStock" aria-labelledby="finished-stock-title" hidden>
+        <div class="page-heading material-heading inventory-heading">
+          <h1 id="finished-stock-title">在庫管理</h1>
+          <div class="inventory-switch" role="group" aria-label="在庫の種類">
+            <button class="button button-secondary" type="button" data-inventory-kind="tezoe" aria-controls="inventory-tezoe" aria-pressed="true" translate="no">Tezoe</button>
+            <button class="button button-secondary" type="button" data-inventory-kind="colorTail" aria-controls="inventory-in-house-color-tail" aria-pressed="false">色しっぽ</button>
+          </div>
+          <div class="material-actions inventory-actions" data-inventory-pane="tezoe"><button class="button button-secondary" type="button" data-stock-action="refresh">更新</button><button class="button button-primary" type="button" data-stock-action="opening">手元の在庫を追加</button></div>
+          <div class="material-actions inventory-actions" data-inventory-pane="colorTail" hidden><button class="button button-secondary" type="button" id="in-house-color-tail-refresh">更新</button></div>
+        </div>
+        <section id="inventory-tezoe" data-inventory-pane="tezoe" aria-label="Tezoe製品在庫">
+          <p id="finished-stock-status" class="material-status" role="status" aria-live="polite"></p>
+          <section class="panel material-panel" aria-labelledby="finished-stock-overview-title">
+            <div class="material-section-heading"><h2 id="finished-stock-overview-title">種類ごとの在庫と見込</h2><span>単位：丁</span></div>
+            <div class="finished-stock-toolbar"><label class="field"><span>在庫見込の基準日</span><input id="finished-stock-asof" type="date" required></label><p>確定した受注を自動表示し、現在庫は受注順に確保します。出荷後の残数と、生産・出荷予定を加味した見込を確認できます。</p></div>
+            <div class="material-table-wrap" tabindex="0" role="region" aria-label="Tezoe製品の種類別在庫と見込。横にスクロールできます">
+              <table class="material-table finished-stock-table finished-stock-overview-table">
+                <colgroup>
+                  <col class="stock-col-product">
+                  <col class="stock-col-current">
+                  <col class="stock-col-backlog">
+                  <col class="stock-col-reserved">
+                  <col class="stock-col-available">
+                  <col class="stock-col-scheduled" span="2">
+                  <col class="stock-col-forecast">
+                  <col class="stock-col-action">
+                  <col class="stock-col-note">
+                </colgroup>
+                <thead><tr><th scope="col">製品番号・品名</th><th scope="col" class="material-number">現在庫<small>実在庫</small></th><th scope="col" class="material-number">受注残</th><th scope="col" class="material-number">確保済<small>現在庫から</small></th><th scope="col" class="material-number">出荷後の<wbr>残数<small>新規に使える<wbr>数量</small></th><th scope="col" class="material-number">完成予定数<small>基準日まで</small></th><th scope="col" class="material-number">出荷予定数<small>基準日まで</small></th><th scope="col" class="material-number">使える<wbr>在庫見込<small>基準日時点</small></th><th scope="col">操作</th><th scope="col">備考</th></tr></thead>
+                <tbody id="finished-stock-rows"></tbody>
+              </table>
+            </div>
+            <p class="finished-stock-footnote">残数見込＝現在庫＋基準日までの生産完了予定－基準日までの出荷予定。「使える在庫見込」は、さらに後日の受注分も確保して差し引きます。負数は不足です。出荷日未定分は差し引き、完成日未定の生産は含めません。予定日は過ぎても自動入出庫しません。</p>
+          </section>
+          <section id="finished-stock-issues" class="panel material-panel material-unresolved" aria-labelledby="finished-stock-issues-title" hidden>
+            <h2 id="finished-stock-issues-title">在庫への反映に確認が必要な受注</h2><div id="finished-stock-issue-list"></div>
+          </section>
+          <section class="panel material-panel" aria-labelledby="finished-stock-orders-title">
+            <div class="material-section-heading"><h2 id="finished-stock-orders-title">受注と出荷予定</h2><span id="finished-stock-orders-count"></span></div>
+            <p class="finished-stock-footnote">出荷予定を保存すると注文数を固定できます。その後「製造計画」で製造総数を不足分＋在庫補充数に調整してください。製造数量は自動変更しません。</p>
+            <div class="material-table-wrap" tabindex="0" role="region" aria-label="受注別の在庫確保と出荷予定。横にスクロールできます"><table class="material-table finished-stock-table finished-stock-orders-table"><thead><tr><th scope="col">製品・得意先・連番</th><th scope="col">注文数</th><th scope="col">在庫出荷済</th><th scope="col">受注残</th><th scope="col">在庫から<small>出荷可能</small></th><th scope="col">不足<small>要製造</small></th><th scope="col">出荷予定</th><th scope="col">不足分の完成予定<small>製造計画</small></th><th scope="col">操作</th></tr></thead><tbody id="finished-stock-order-rows"></tbody></table></div>
+          </section>
+          <section class="panel material-panel" aria-labelledby="finished-stock-plans-title">
+            <div class="material-section-heading"><h2 id="finished-stock-plans-title">完成予定と在庫補充</h2><span id="finished-stock-plans-count"></span></div>
+            <div class="material-table-wrap" tabindex="0" role="region" aria-label="完成日順の生産と在庫補充予定。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">完成予定日</th><th scope="col">製品・連番</th><th scope="col">製造総数</th><th scope="col">注文向け製造</th><th scope="col">在庫予定分</th><th scope="col">在庫入庫済</th><th scope="col">在庫追加残</th><th scope="col">完成日の在庫見込</th><th scope="col">製造・入庫</th></tr></thead><tbody id="finished-stock-plan-rows"></tbody></table></div>
+          </section>
+          <section class="panel material-panel" aria-labelledby="finished-stock-lots-title">
+            <div class="material-section-heading"><h2 id="finished-stock-lots-title">製造ロットから在庫を確認</h2><label class="bulk-check display-switch"><input id="finished-stock-exhausted" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span>残数0のロットも表示</label></div>
+            <div class="material-table-wrap" tabindex="0" role="region" aria-label="製造日・製造担当・ロットごとの在庫。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">製品番号</th><th scope="col">ロット・製造案件</th><th scope="col">製造日</th><th scope="col">製造担当</th><th scope="col">入庫日</th><th scope="col">入庫数</th><th scope="col">残数</th><th scope="col">操作</th></tr></thead><tbody id="finished-stock-lot-rows"></tbody></table></div>
+          </section>
+          <section class="panel material-panel" aria-labelledby="finished-stock-history-title">
+            <div class="material-section-heading"><h2 id="finished-stock-history-title">入出庫と出荷元の履歴</h2><span id="finished-stock-history-count"></span></div>
+            <div class="finished-stock-toolbar"><label class="field"><span>製品</span><select id="finished-stock-product-filter"><option value="all">すべて</option></select></label><label class="field finished-stock-search"><span>履歴を検索</span><input id="finished-stock-history-search" type="search" placeholder="得意先・注文番号・ロット・製造担当"></label></div>
+            <div class="material-table-wrap finished-stock-history-wrap" tabindex="0" role="region" aria-label="入出庫履歴と出荷したロット。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">日付・操作</th><th scope="col">製品・数量</th><th scope="col">得意先・注文番号</th><th scope="col">出荷元ロット・製造日・製造担当</th><th scope="col">備考・記録者</th><th scope="col">訂正</th></tr></thead><tbody id="finished-stock-history-rows"></tbody></table></div>
+          </section>
+          <details class="material-help"><summary>製品在庫の使い方</summary><p>注文を保存・取込確定すると受注に自動反映します。確認前の取込候補は含めません。出荷予定の設定前は「製造総数−うち在庫予定」を注文数として使います。</p><p>「出荷予定」で実際の注文数、在庫から出す累計数量、先に出荷／不足分と一緒に出荷、出荷日、製造の完成予定日を保存します。以後は製造数量を変更しても保存した注文数を維持します。「製造計画」で製造総数を不足分＋在庫補充分へ手動調整してください。全数を在庫から出す場合は製造総数0にもできます。</p><p>見込は現在庫＋完成予定数−出荷予定数です。注文向けの製造と在庫補充の両方を含めます。出荷日未定の受注も差し引き、完成日未定の生産は含めません。負数は不足を表し、予定日を過ぎても実在庫は自動変更しません。</p><p>在庫を出すときは対象の受注を選び、実際の出荷日・数量とロットを記録します。不足分と一緒に出荷する予定では、不足分の製造完了後に在庫分を記録します。注文向けの製造分は直接出荷し、出荷待ち一覧で案件の出荷完了を記録してください。</p><p>在庫補充分は最終仕上げと研磨からの全数戻りの後、実際の製造日・製造担当を確認して入庫します。開始在庫で製造元が不明なら空欄で登録できます。履歴を訂正するときは理由を付けて取り消し、正しい内容を記録してください。</p></details>
         </section>
-        <section id="finished-stock-issues" class="panel material-panel material-unresolved" aria-labelledby="finished-stock-issues-title" hidden>
-          <h2 id="finished-stock-issues-title">在庫への反映に確認が必要な受注</h2><div id="finished-stock-issue-list"></div>
+        <section id="inventory-in-house-color-tail" data-inventory-pane="colorTail" aria-label="社内色しっぽ在庫" hidden>
+          <p id="in-house-color-tail-status" class="material-status" role="status"></p>
+          <div id="in-house-color-tail-content" hidden>
+            <div class="material-table-wrap" tabindex="0" role="region" aria-label="社内色しっぽの在庫一覧">
+              <table class="material-table in-house-color-tail-table" id="in-house-color-tail-table">
+                <thead><tr><th scope="col">品番・仕様</th><th scope="col" class="material-number">現在庫（丁）</th><th scope="col">操作</th></tr></thead>
+              </table>
+            </div>
+            <details class="material-help" id="in-house-color-tail-history">
+              <summary>出荷・入庫・調整の履歴</summary>
+              <p id="in-house-color-tail-history-empty">まだ記録がありません。</p>
+              <div class="material-table-wrap in-house-color-tail-history" tabindex="0" role="region" aria-label="色しっぽ在庫の新しい記録50件まで" hidden>
+                <table class="material-table"><thead><tr><th scope="col">記録日時</th><th scope="col">品番</th><th scope="col">操作</th><th scope="col">在庫の変化（丁）</th><th scope="col">備考・記録者</th></tr></thead><tbody id="in-house-color-tail-events"></tbody></table>
+              </div>
+            </details>
+          </div>
         </section>
-        <section class="panel material-panel" aria-labelledby="finished-stock-orders-title">
-          <div class="material-section-heading"><h2 id="finished-stock-orders-title">受注と出荷予定</h2><span id="finished-stock-orders-count"></span></div>
-          <p class="finished-stock-footnote">出荷予定を保存すると注文数を固定できます。その後「製造計画」で製造総数を不足分＋在庫補充数に調整してください。製造数量は自動変更しません。</p>
-          <div class="material-table-wrap" tabindex="0" role="region" aria-label="受注別の在庫確保と出荷予定。横にスクロールできます"><table class="material-table finished-stock-table finished-stock-orders-table"><thead><tr><th scope="col">製品・得意先・連番</th><th scope="col">注文数</th><th scope="col">在庫出荷済</th><th scope="col">受注残</th><th scope="col">在庫から<small>出荷可能</small></th><th scope="col">不足<small>要製造</small></th><th scope="col">出荷予定</th><th scope="col">不足分の完成予定<small>製造計画</small></th><th scope="col">操作</th></tr></thead><tbody id="finished-stock-order-rows"></tbody></table></div>
-        </section>
-        <section class="panel material-panel" aria-labelledby="finished-stock-plans-title">
-          <div class="material-section-heading"><h2 id="finished-stock-plans-title">完成予定と在庫補充</h2><span id="finished-stock-plans-count"></span></div>
-          <div class="material-table-wrap" tabindex="0" role="region" aria-label="完成日順の生産と在庫補充予定。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">完成予定日</th><th scope="col">製品・連番</th><th scope="col">製造総数</th><th scope="col">注文向け製造</th><th scope="col">在庫予定分</th><th scope="col">在庫入庫済</th><th scope="col">在庫追加残</th><th scope="col">完成日の在庫見込</th><th scope="col">製造・入庫</th></tr></thead><tbody id="finished-stock-plan-rows"></tbody></table></div>
-        </section>
-        <section class="panel material-panel" aria-labelledby="finished-stock-lots-title">
-          <div class="material-section-heading"><h2 id="finished-stock-lots-title">製造ロットから在庫を確認</h2><label class="bulk-check display-switch"><input id="finished-stock-exhausted" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span>残数0のロットも表示</label></div>
-          <div class="material-table-wrap" tabindex="0" role="region" aria-label="製造日・製造担当・ロットごとの在庫。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">製品番号</th><th scope="col">ロット・製造案件</th><th scope="col">製造日</th><th scope="col">製造担当</th><th scope="col">入庫日</th><th scope="col">入庫数</th><th scope="col">残数</th><th scope="col">操作</th></tr></thead><tbody id="finished-stock-lot-rows"></tbody></table></div>
-        </section>
-        <section class="panel material-panel" aria-labelledby="finished-stock-history-title">
-          <div class="material-section-heading"><h2 id="finished-stock-history-title">入出庫と出荷元の履歴</h2><span id="finished-stock-history-count"></span></div>
-          <div class="finished-stock-toolbar"><label class="field"><span>製品</span><select id="finished-stock-product-filter"><option value="all">すべて</option></select></label><label class="field finished-stock-search"><span>履歴を検索</span><input id="finished-stock-history-search" type="search" placeholder="得意先・注文番号・ロット・製造担当"></label></div>
-          <div class="material-table-wrap finished-stock-history-wrap" tabindex="0" role="region" aria-label="入出庫履歴と出荷したロット。横にスクロールできます"><table class="material-table finished-stock-table"><thead><tr><th scope="col">日付・操作</th><th scope="col">製品・数量</th><th scope="col">得意先・注文番号</th><th scope="col">出荷元ロット・製造日・製造担当</th><th scope="col">備考・記録者</th><th scope="col">訂正</th></tr></thead><tbody id="finished-stock-history-rows"></tbody></table></div>
-        </section>
-        <details class="material-help"><summary>製品在庫の使い方</summary><p>注文を保存・取込確定すると受注に自動反映します。確認前の取込候補は含めません。出荷予定の設定前は「製造総数−うち在庫予定」を注文数として使います。</p><p>「出荷予定」で実際の注文数、在庫から出す累計数量、先に出荷／不足分と一緒に出荷、出荷日、製造の完成予定日を保存します。以後は製造数量を変更しても保存した注文数を維持します。「製造計画」で製造総数を不足分＋在庫補充分へ手動調整してください。全数を在庫から出す場合は製造総数0にもできます。</p><p>見込は現在庫＋完成予定数−出荷予定数です。注文向けの製造と在庫補充の両方を含めます。出荷日未定の受注も差し引き、完成日未定の生産は含めません。負数は不足を表し、予定日を過ぎても実在庫は自動変更しません。</p><p>在庫を出すときは対象の受注を選び、実際の出荷日・数量とロットを記録します。不足分と一緒に出荷する予定では、不足分の製造完了後に在庫分を記録します。注文向けの製造分は直接出荷し、出荷待ち一覧で案件の出荷完了を記録してください。</p><p>在庫補充分は最終仕上げと研磨からの全数戻りの後、実際の製造日・製造担当を確認して入庫します。開始在庫で製造元が不明なら空欄で登録できます。履歴を訂正するときは理由を付けて取り消し、正しい内容を記録してください。</p></details>
       </section>
 
       <section class="view" data-view-panel="polishing" aria-labelledby="polishing-title" hidden>
@@ -822,6 +862,32 @@
         <footer class="dialog-footer"><button class="button button-quiet" type="button" data-casting-action="close">閉じる</button><button class="button button-primary" type="submit" id="casting-submit" hidden>記録する</button></footer>
       </form>
     </dialog>
+    <dialog class="app-dialog color-tail-stock-dialog" id="color-tail-stock-dialog" aria-labelledby="color-tail-dialog-title">
+      <form class="dialog-shell" id="color-tail-stock-form" autocomplete="off">
+        <header class="dialog-header"><h2 id="color-tail-dialog-title">色しっぽ・パイプ在庫</h2><button class="icon-button" type="button" data-color-tail-action="close" aria-label="色しっぽ・パイプ在庫の画面を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button></header>
+        <div class="dialog-body"><div id="color-tail-dialog-content"></div><p id="color-tail-dialog-status" class="material-status" role="status" aria-live="polite"></p></div>
+        <footer class="dialog-footer"><button class="button button-quiet" type="button" data-color-tail-action="close">閉じる</button><button class="button button-primary" type="submit" id="color-tail-submit" hidden>記録する</button></footer>
+      </form>
+    </dialog>
+    <dialog class="app-dialog casting-stock-dialog in-house-color-tail-dialog" id="in-house-color-tail-dialog" aria-labelledby="in-house-color-tail-dialog-title">
+      <form class="dialog-shell" id="in-house-color-tail-form" autocomplete="off">
+        <header class="dialog-header">
+          <h2 id="in-house-color-tail-dialog-title">色しっぽ在庫</h2>
+          <button class="icon-button" type="button" data-in-house-color-tail-close aria-label="色しっぽ在庫の入力を閉じる"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button>
+        </header>
+        <div class="dialog-body">
+          <p class="casting-entry-summary" id="in-house-color-tail-preview" role="status"></p>
+          <fieldset class="casting-presets" id="in-house-color-tail-presets"><legend>数量を選ぶ</legend></fieldset>
+          <label class="field"><span id="in-house-color-tail-quantity-label">数量（丁）</span><input type="number" name="quantity" inputmode="numeric" step="1" min="1" required></label>
+          <label class="field"><span>備考（任意）</span><textarea name="note" maxlength="500" rows="2"></textarea></label>
+          <p id="in-house-color-tail-form-status" class="material-status" role="status"></p>
+        </div>
+        <footer class="dialog-footer">
+          <button class="button button-quiet" type="button" data-in-house-color-tail-close>閉じる</button>
+          <button class="button button-primary" type="submit" id="in-house-color-tail-submit">記録する</button>
+        </footer>
+      </form>
+    </dialog>
     <script src="finished-stock.js" defer data-inline="finished-stock"></script>
     <script src="finished-stock-orders.js" defer data-inline="finished-stock-orders"></script>
     <script src="finished-stock-ui.js" defer data-inline="finished-stock-ui"></script>
@@ -829,6 +895,10 @@
     <script src="materials-ui.js" defer data-inline="materials-ui"></script>
     <script src="casting-stock.js" defer data-inline="casting-stock"></script>
     <script src="casting-stock-ui.js" defer data-inline="casting-stock-ui"></script>
+    <script src="color-tail-stock.js" defer data-inline="color-tail-stock"></script>
+    <script src="color-tail-stock-ui.js" defer data-inline="color-tail-stock-ui"></script>
+    <script src="in-house-color-tail-stock.js" defer data-inline="in-house-color-tail-stock"></script>
+    <script src="in-house-color-tail-stock-ui.js" defer data-inline="in-house-color-tail-stock-ui"></script>
     <script src="access-session.js" defer data-inline="access-session"></script>
     <script src="app.js" defer data-inline="script"></script>
   </body>

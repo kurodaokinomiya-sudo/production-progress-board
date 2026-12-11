@@ -145,7 +145,12 @@ function canWorkOnJob(job) {
     || (job.shippingStatus !== "shipped" && !isDone(job))));
 }
 
+function canUseColorTailStock(access = state.access) {
+  return !state.accessRevoked && Boolean(access?.email);
+}
+
 function canAccessView(view, access = state.access) {
+  if (view === "colorTailStock") return canUseColorTailStock(access);
   if (view === "castingStock") return canWork(access);
   if (["materials", "finishedStock"].includes(view)) return canEdit(access);
   if (isWorkerUser(access)) return ["orders", "shipping", "distribution", "completed", "settings"].includes(view);
@@ -198,6 +203,8 @@ function trackApiMutations(target) {
     adjustMaterialStock: "材料の在庫調整を反映中…", cancelMaterialOrder: "材料の発注残を取り消し中…",
     saveMaterialExclusion: "材料を使わない製品の登録を反映中…",
     startCastingInventory: "鋳物の開始在庫を保存中…", saveCastingInventoryChange: "鋳物在庫を更新中…",
+    saveInHouseColorTailInventoryChange: "色しっぽ在庫を更新中…",
+    startColorTailInventory: "色しっぽ・パイプの開始在庫を保存中…", saveColorTailInventoryChange: "色しっぽ・パイプ在庫を更新中…",
   };
   Object.entries(labels).forEach(([method, label]) => {
     const original = target[method];
@@ -289,7 +296,12 @@ class AppsScriptApi {
   getCastingInventory(payload) { return this.call("getCastingInventory", payload); }
   getCastingInventoryHistory(partId) { return this.call("getCastingInventoryHistory", partId); }
   startCastingInventory(payload) { return this.call("startCastingInventory", payload); }
+  getInHouseColorTailInventory() { return this.call("getInHouseColorTailInventory"); }
+  saveInHouseColorTailInventoryChange(payload) { return this.call("saveInHouseColorTailInventoryChange", payload); }
   saveCastingInventoryChange(payload) { return this.call("saveCastingInventoryChange", payload); }
+  getColorTailInventory(payload) { return this.call("getColorTailInventory", payload); }
+  startColorTailInventory(payload) { return this.call("startColorTailInventory", payload); }
+  saveColorTailInventoryChange(payload) { return this.call("saveColorTailInventoryChange", payload); }
   getFinishedStock() { return this.call("getFinishedStock"); }
   receiveFinishedStock(payload) { return this.call("receiveFinishedStock", payload); }
   shipFinishedStock(payload) { return this.call("shipFinishedStock", payload); }
@@ -496,6 +508,44 @@ class MockApi {
     return navigator.locks ? navigator.locks.request(`${this.storageKey}:intake-approval`, commit) : commit();
   }
 
+  async getColorTailInventory({ opId } = {}) {
+    if (!canUseColorTailStock()) throw new Error("利用権限が必要です。");
+    const saved = this.read().colorTailInventory;
+    return ColorTailStock.project(saved?.opening ?? null, saved?.events ?? [], opId);
+  }
+
+  async startColorTailInventory({ quantities }) {
+    const commit = () => {
+      if (!canUseColorTailStock() || !isOwnerUser()) throw new Error("開始在庫を登録できるのは所有者です。");
+      const data = this.read();
+      const saved = data.colorTailInventory;
+      const opening = ColorTailStock.openingRecord(quantities, { createdAt: new Date().toISOString(), actor: state.access.email }, saved?.opening);
+      if (saved) return ColorTailStock.project(opening, saved.events);
+      const snapshot = ColorTailStock.project(opening, []);
+      data.colorTailInventory = { opening, events: [] };
+      this.write(data);
+      return snapshot;
+    };
+    return navigator.locks ? navigator.locks.request(`${this.storageKey}:intake-approval`, commit) : commit();
+  }
+
+  async saveColorTailInventoryChange(request) {
+    const commit = () => {
+      if (!canUseColorTailStock()) throw new Error("利用権限が必要です。");
+      const data = this.read();
+      const saved = data.colorTailInventory;
+      const { event, snapshot } = ColorTailStock.apply(saved?.opening ?? null, saved?.events ?? [], request, {
+        createdAt: new Date().toISOString(), actor: state.access.email,
+      });
+      if (event) {
+        saved.events.push(event);
+        this.write(data);
+      }
+      return snapshot;
+    };
+    return navigator.locks ? navigator.locks.request(`${this.storageKey}:intake-approval`, commit) : commit();
+  }
+
   async getFinishedStock() {
     if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
     if (!globalThis.FinishedStock) throw new Error("Tezoe製品在庫を読み込み直してください。");
@@ -507,6 +557,39 @@ class MockApi {
     };
     if (globalThis.navigator?.locks) return navigator.locks.request(`${this.storageKey}:intake-approval`, readSnapshot);
     return readSnapshot();
+  }
+
+  inHouseColorTailSeed() {
+    return {
+      sourceAsOf: todayIso(),
+      items: [
+        { id: "DEMO-COLOR-01", category: "ケリソン", shape: "ストレート", color: "BL", tip: "斜刃", size: "3㎜", quantity: 5 },
+        { id: "DEMO-COLOR-02", category: "鋭匙鉗子", shape: "上向き", color: "RD", tip: "", size: "2㎜", quantity: 0 },
+      ],
+    };
+  }
+
+  async getInHouseColorTailInventory() {
+    if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
+    return InHouseColorTailStock.project(this.inHouseColorTailSeed(), this.read().inHouseColorTailStockEvents || []);
+  }
+
+  async saveInHouseColorTailInventoryChange(input) {
+    const commit = () => {
+      if (!canEdit() || state.accessRevoked) throw new Error("編集権限が必要です。");
+      const data = this.read();
+      const events = data.inHouseColorTailStockEvents || [];
+      const { event, snapshot } = InHouseColorTailStock.apply(this.inHouseColorTailSeed(), events, input, {
+        createdAt: new Date().toISOString(),
+        actor: state.access.email || "owner@example.com",
+      });
+      if (event) {
+        data.inHouseColorTailStockEvents = [...events, event];
+        this.write(data);
+      }
+      return snapshot;
+    };
+    return navigator.locks ? navigator.locks.request(`${this.storageKey}:intake-approval`, commit) : commit();
   }
 
   reconcileStockFulfillments(data) {
@@ -1332,7 +1415,10 @@ const api = trackApiMutations(isAppsScript ? new AppsScriptApi() : new MockApi()
 let materialUi = null;
 let materialRefreshPromise = null;
 let finishedStockUi = null;
+let inHouseColorTailStockUi = null;
+let inventoryKind = "tezoe";
 let castingStockUi = null;
+let colorTailStockUi = null;
 const stockFulfillmentAttempts = new Map();
 
 function renderCastingStockWorkspace() {
@@ -1345,6 +1431,15 @@ function renderCastingStockWorkspace() {
     });
   }
   castingStockUi.render();
+}
+
+function renderColorTailStockWorkspace() {
+  if (!canUseColorTailStock() || !globalThis.ColorTailStockUI) return;
+  colorTailStockUi ??= ColorTailStockUI.create({
+    api, today: todayIso, canUse: canUseColorTailStock,
+    canStart: () => canUseColorTailStock() && isOwnerUser(), openDialog, closeDialog,
+  });
+  colorTailStockUi.render();
 }
 
 function getFinishedStockUi() {
@@ -1378,12 +1473,29 @@ function getFinishedStockUi() {
 
 function invalidateFinishedStock({ passive = false } = {}) {
   const controller = finishedStockUi || (state.activeView === "finishedStock" ? getFinishedStockUi() : null);
-  if (controller) controller.invalidate({ refresh: canEdit() && !state.accessRevoked && state.activeView === "finishedStock", passive });
+  if (controller) controller.invalidate({ refresh: canEdit() && !state.accessRevoked && state.activeView === "finishedStock" && inventoryKind === "tezoe", passive });
 }
 
 function renderFinishedStockWorkspace() {
   if (!canEdit() || state.accessRevoked) { finishedStockUi?.clear(); return; }
   return getFinishedStockUi()?.render();
+}
+
+function showInventoryKind(kind) {
+  inventoryKind = kind;
+  qsa("[data-inventory-kind]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.inventoryKind === kind));
+  });
+  qsa("[data-inventory-pane]").forEach((panel) => { panel.hidden = panel.dataset.inventoryPane !== kind; });
+}
+
+function renderInventoryWorkspace({ refresh = false } = {}) {
+  if (inventoryKind === "tezoe") return renderFinishedStockWorkspace();
+  if (!canEdit() || state.accessRevoked || !globalThis.InHouseColorTailStockUI) return;
+  inHouseColorTailStockUi ??= InHouseColorTailStockUI.create({
+    api, canEdit: () => canEdit() && !state.accessRevoked, openDialog, closeDialog, notify: showToast,
+  });
+  return refresh ? inHouseColorTailStockUi.refresh({ passive: true }) : inHouseColorTailStockUi.render();
 }
 
 async function openStockOrder(id) {
@@ -2844,7 +2956,11 @@ async function syncSnapshot({ quiet, historyOnly, refreshFinishedStock = true })
     }
     if (!canEdit()) finishedStockUi?.clear();
     else if (refreshFinishedStock && !historyOnly && unchanged && state.activeView === "finishedStock") invalidateFinishedStock({ passive: true });
+    if (!historyOnly && unchanged && canEdit() && state.activeView === "finishedStock" && inventoryKind === "colorTail") {
+      void inHouseColorTailStockUi?.refresh({ passive: quiet });
+    }
     if (!historyOnly && unchanged && canWork() && state.activeView === "castingStock") void castingStockUi?.refresh({ passive: quiet });
+    if (!historyOnly && unchanged && canUseColorTailStock() && state.activeView === "colorTailStock") void colorTailStockUi?.refresh({ passive: quiet });
     state.lastSync = snapshot.serverTime || new Date().toISOString();
     setStartupState();
     renderAll();
@@ -2921,7 +3037,8 @@ function renderActiveView() {
     polishing: renderPolishingWorkspace,
     materials: renderMaterialWorkspace,
     castingStock: renderCastingStockWorkspace,
-    finishedStock: renderFinishedStockWorkspace,
+    colorTailStock: renderColorTailStockWorkspace,
+    finishedStock: renderInventoryWorkspace,
     intake: renderIntake,
     settings: renderSettings,
   };
@@ -2931,6 +3048,7 @@ function renderActiveView() {
 function closeMutationDialogs() {
   pendingDiscardDialog = null;
   if (qs("#discard-dialog")?.open) qs("#discard-dialog").close();
+  inHouseColorTailStockUi?.clear();
   castingStockUi?.clear();
   ["#order-dialog", "#process-dialog", "#polishing-dialog", "#polishing-history-dialog", "#material-dialog", "#import-dialog", "#intake-dialog", "#bulk-intake-dialog", "#customer-rules-dialog", "#intake-learning-dialog"].forEach((selector) => {
     const dialog = qs(selector);
@@ -2967,6 +3085,7 @@ function applyAccessVisibility() {
     state.materialInventory = null;
     materialUi?.setSnapshot(null);
     finishedStockUi?.clear();
+    inHouseColorTailStockUi?.clear();
     if (qs("#material-dialog")?.open) qs("#material-dialog").close();
   }
   if (!worker) castingStockUi?.clear();
@@ -4804,7 +4923,9 @@ function handleAccessRequired() {
   state.materialInventory = null;
   materialUi?.invalidate();
   finishedStockUi?.clear();
+  inHouseColorTailStockUi?.clear();
   castingStockUi?.clear();
+  colorTailStockUi?.clear();
   failedOrderDrafts.clear();
   stockFulfillmentAttempts.clear();
   failedProcessDrafts.clear();
@@ -5061,6 +5182,7 @@ function switchView(view) {
   if (!canAccessView(view)) view = isWorkerUser() ? "orders" : "dashboard";
   if (view !== state.activeView) dialogOpenRevision += 1;
   state.activeView = view;
+  if (view === "finishedStock") showInventoryKind("tezoe");
   placeLedgerNavigation(view);
   document.body.classList.toggle("is-ledger-view", ["orders", "shipping", "completed"].includes(view));
   document.body.classList.toggle("is-ledger-focus", ["orders", "shipping", "completed"].includes(view) && (state.ledgerDisplay.compact || state.ledgerDisplay.progressOnly));
@@ -5128,7 +5250,9 @@ function openDialog(dialog, initialFocusSelector = "") {
 let pendingDiscardDialog = null;
 
 function dialogEditSnapshot(dialog) {
+  if (dialog.id === "in-house-color-tail-dialog") return inHouseColorTailStockUi?.editSnapshot();
   if (dialog.id === "casting-stock-dialog") return castingStockUi?.editSnapshot();
+  if (dialog.id === "color-tail-stock-dialog") return colorTailStockUi?.editSnapshot();
   if (dialog.id === "process-dialog") {
     const value = processFromForm(qs("#process-form"));
     return processEditSnapshot(value);
@@ -5156,6 +5280,8 @@ function dialogHasUnsavedEdits(dialog) {
 
 function confirmPageUnload(event) {
   if (!backgroundOperations.size && !materialUi?.hasUnsavedNotes() && !castingStockUi?.hasUnsavedNotes()
+    && !inHouseColorTailStockUi?.hasUnconfirmedSave()
+    && !colorTailStockUi?.isCloseBlocked()
     && !qsa("dialog[open]").some(dialogHasUnsavedEdits)) return;
   event.preventDefault();
   event.returnValue = "";
@@ -5182,10 +5308,18 @@ function savePendingDialogEdits() {
   } else if (target.id === "order-dialog") {
     form = qs("#order-form");
     if (!canEdit() || jobMutationPending(form.elements.id.value)) return;
+  } else if (target.id === "in-house-color-tail-dialog") {
+    if (!canEdit()) return;
+    form = qs("#in-house-color-tail-form");
+    submitter = qs("#in-house-color-tail-submit");
   } else if (target.id === "casting-stock-dialog") {
     form = qs("#casting-stock-form");
     if (!canWork()) return;
     submitter = qs("#casting-submit");
+  } else if (target.id === "color-tail-stock-dialog") {
+    form = qs("#color-tail-stock-form");
+    if (!canUseColorTailStock()) return;
+    submitter = qs("#color-tail-submit");
   } else return;
   const warning = qs("#discard-dialog");
   warning._returnFocus = null;
@@ -5194,6 +5328,7 @@ function savePendingDialogEdits() {
 }
 
 function closeDialog(dialog, { force = false } = {}) {
+  if (!force && dialog.id === "color-tail-stock-dialog" && colorTailStockUi?.isCloseBlocked()) return;
   if (dialog.id === "finished-stock-dialog") {
     if (force) finishedStockUi?.clear();
     else finishedStockUi?.close();
@@ -7446,6 +7581,11 @@ async function migrateSheet(button, apply = false) {
 }
 
 function bindEvents() {
+  qsa("[data-inventory-kind]").forEach((button) => button.addEventListener("click", () => {
+    if (!canEdit() || state.accessRevoked || state.activeView !== "finishedStock" || inventoryKind === button.dataset.inventoryKind) return;
+    showInventoryKind(button.dataset.inventoryKind);
+    void renderInventoryWorkspace({ refresh: true });
+  }));
   document.addEventListener("pointerdown", pressRipple, { passive: true });
   document.addEventListener("invalid", (event) => {
     if (event.target.matches("input, select, textarea")) showFieldError(event.target);

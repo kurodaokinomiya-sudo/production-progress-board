@@ -8,7 +8,7 @@ const read = (relative) => readFile(path.join(root, relative), "utf8");
 
 await mkdir(dist, { recursive: true });
 
-const [htmlSource, tokens, stylesSource, script, intakeDuplicates, intakeLearning, pdfIntakeText, finishedStock, finishedStockOrders, finishedStockUi, materials, materialsUi, castingStock, castingStockUi, accessSession, accessBootstrap, pdfJsSource, pdfWorkerSource] = await Promise.all([
+const [htmlSource, tokens, stylesSource, script, intakeDuplicates, intakeLearning, pdfIntakeText, finishedStock, finishedStockOrders, finishedStockUi, materials, materialsUi, castingStock, castingStockUi, colorTailStock, colorTailStockUi, inHouseColorTailStock, inHouseColorTailStockUi, accessSession, accessBootstrap, pdfJsSource, pdfWorkerSource] = await Promise.all([
   read("src/index.html"),
   read("tokens.css"),
   read("src/styles.css"),
@@ -23,6 +23,10 @@ const [htmlSource, tokens, stylesSource, script, intakeDuplicates, intakeLearnin
   read("src/materials-ui.js"),
   read("src/casting-stock.js"),
   read("src/casting-stock-ui.js"),
+  read("src/color-tail-stock.js"),
+  read("src/color-tail-stock-ui.js"),
+  read("src/in-house-color-tail-stock.js"),
+  read("src/in-house-color-tail-stock-ui.js"),
   read("src/access-session.js"),
   read("src/access-bootstrap.js"),
   read("node_modules/pdfjs-dist/build/pdf.min.mjs"),
@@ -51,7 +55,11 @@ const html = htmlSource
   .replace('<script src="materials-ui.js" defer data-inline="materials-ui"></script>', () => `<script data-bundle="materials-ui">\n${materialsUi}\n</script>`)
   .replace('<script src="casting-stock.js" defer data-inline="casting-stock"></script>', () => `<script data-bundle="casting-stock">\n${castingStock}\n</script>`)
   .replace('<script src="casting-stock-ui.js" defer data-inline="casting-stock-ui"></script>', () => `<script data-bundle="casting-stock-ui">\n${castingStockUi}\n</script>`)
+  .replace('<script src="color-tail-stock.js" defer data-inline="color-tail-stock"></script>', () => `<script data-bundle="color-tail-stock">\n${colorTailStock}\n</script>`)
+  .replace('<script src="color-tail-stock-ui.js" defer data-inline="color-tail-stock-ui"></script>', () => `<script data-bundle="color-tail-stock-ui">\n${colorTailStockUi}\n</script>`)
   .replace('<script src="access-session.js" defer data-inline="access-session"></script>', () => `<script data-bundle="access-session">\n${accessSession}\n</script>`)
+  .replace('<script src="in-house-color-tail-stock.js" defer data-inline="in-house-color-tail-stock"></script>', () => `<script data-bundle="in-house-color-tail-stock">\n${inHouseColorTailStock}\n</script>`)
+  .replace('<script src="in-house-color-tail-stock-ui.js" defer data-inline="in-house-color-tail-stock-ui"></script>', () => `<script data-bundle="in-house-color-tail-stock-ui">\n${inHouseColorTailStockUi}\n</script>`)
   .replace(
     '<script src="app.js" defer data-inline="script"></script>',
     () => `${pdfJsBootstrap}\n<script data-bundle="app">\n${script}\n</script>`,
@@ -80,5 +88,7 @@ await writeFile(path.join(dist, "IntakeLearningLogic.gs"), intakeLearning, "utf8
 await writeFile(path.join(dist, "MaterialLogic.gs"), materials, "utf8");
 await writeFile(path.join(dist, "FinishedStockLogic.gs"), `${finishedStockOrders}\n${finishedStock}`, "utf8");
 await writeFile(path.join(dist, "CastingStockLogic.gs"), castingStock, "utf8");
+await writeFile(path.join(dist, "InHouseColorTailStockLogic.gs"), inHouseColorTailStock, "utf8");
+await writeFile(path.join(dist, "ColorTailStockLogic.gs"), colorTailStock, "utf8");
 
-console.log(`Apps Script bundle: dist/Index.html + dist/Access.html + ${backendFiles.length + 5} backend files`);
+console.log(`Apps Script bundle: dist/Index.html + dist/Access.html + ${backendFiles.length + 7} backend files`);
