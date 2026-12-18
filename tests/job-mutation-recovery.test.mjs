@@ -63,6 +63,46 @@ test("manual creation rechecks intake-created orders under lock and accepts a cu
   assert.equal(JSON.parse(extraLogs[0].detailJson).duplicateDecision.matches[0].id, imported.id);
 });
 
+test("identity corrections exclude self, require current consent and do not consume materials again", async () => {
+  const { context: c } = await sheetsFixture(files);
+  const candidate = intake(c);
+  const a = c.approveIntake({ intakeId: candidate.id, order: { ...order, serialNo: "SYN-A", quantity: 3 } });
+  const b = c.saveJob({ ...order, serialNo: "SYN-B", quantity: 3, requestId: "create-b" });
+  const change = { ...b, serialNo: "ＳＹＮ－Ａ", requestId: "edit-b" };
+  const pending = c.saveJob(change);
+  assert.equal(pending.code, "JOB_DUPLICATE");
+  assert.deepEqual(Array.from(pending.matches, match => match.id), [a.id]);
+  assert.equal(jobs(c).find(job => job.id === b.id).serialNo, "SYN-B");
+  const approve = result => ({ action: "add_separate", signature: result.duplicateSignature });
+  const archived = c.setJobArchived({ id: a.id, version: a.version, archived: true });
+  const refreshed = c.saveJob({ ...change, duplicateDecision: approve(pending) });
+  assert.equal(refreshed.matches[0].status, "archived");
+  const confirm = { ...change, duplicateDecision: approve(refreshed) };
+  const saved = c.saveJob(confirm);
+  assert.equal(c.saveJob(confirm).version, saved.version);
+  const edits = logs(c).filter(row => row.action === "job.update" && row.entityId === b.id);
+  assert.equal(edits.length, 1);
+  assert.equal(JSON.parse(edits[0].detailJson).duplicateDecision.matches[0].id, a.id);
+  const restore = { id: a.id, version: archived.version, archived: false, requestId: "restore-a" };
+  const warning = c.setJobArchived(restore);
+  assert.equal(warning.code, "JOB_DUPLICATE");
+  assert.equal(c.setJobArchived({ ...restore, duplicateDecision: approve(warning) }).archived, false);
+  assert.equal(c.saveJob({ ...saved, note: "備考だけ", requestId: "note-b" }).note, "備考だけ");
+  assert.equal(jobs(c).reduce((n, job) => n + job.quantity, 0), 6);
+  assert.equal(stock(c), 22);
+});
+
+test("concurrent corrections and changes to customer or external identity check the latest rows", async () => {
+  const { context: c } = await sheetsFixture(files);
+  const a = c.saveJob({ ...order, customer: "別得意先" });
+  const b = c.saveJob(order);
+  assert.equal(c.saveJob({ ...a, customer: b.customer }).code, "JOB_DUPLICATE");
+  const first = c.saveJob({ ...a, customer: b.customer, serialNo: "OTHER", externalOrderNo: "PO-A" });
+  assert.equal(c.saveJob({ ...b, serialNo: first.serialNo }).code, "JOB_DUPLICATE");
+  assert.equal(c.saveJob({ ...b, externalOrderNo: "PO-A" }).code, "JOB_DUPLICATE");
+  assert.throws(() => c.saveJob({ ...a, customer: b.customer }), /別の端末/);
+});
+
 test("manual duplicate review identifies deleted jobs and allows a separate order", async () => {
   const { context: c } = await sheetsFixture(files);
   const original = c.saveJob(order);

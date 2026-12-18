@@ -283,7 +283,9 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
     await shipMixed(a, job, 2);
     const completed = await a.saveJob({ ...job, shippingStatus: "shipped", requestId: "surplus-completion" });
     const surplus = await a.saveJob({ ...completed, stockPlannedQuantity: 3, requestId: "set-surplus" });
-    const received = await a.receiveFinishedStock({ requestId: "receive-surplus", expectedVersion: (await a.getFinishedStock()).version,
+    const beforeReceipt = await a.getFinishedStock();
+    const received = await a.receiveFinishedStock({ requestId: "receive-surplus", expectedVersion: beforeReceipt.version,
+      productId: "26001", receiptKey: beforeReceipt.plans.find(plan => plan.jobId === surplus.id).receiptKey,
       jobId: surplus.id, jobVersion: surplus.version, quantity: 3, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
     assert.equal(surplus.customerShipmentQuantity, 5);
     assert.equal(received.products[0].stockQuantity, 3);
@@ -293,7 +295,9 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
   test(`${name}: received units prevent reverting finishing and polishing until their movements are canceled`, async () => {
     const h = await factory(), a = h.api;
     const job = await manufacturingReady(h, { quantity: 5, stockPlannedQuantity: 3, scheduledStock: 0 });
-    const received = await a.receiveFinishedStock({ requestId: "partial-receipt", expectedVersion: (await a.getFinishedStock()).version, jobId: job.id, jobVersion: job.version,
+    const beforeReceipt = await a.getFinishedStock();
+    const received = await a.receiveFinishedStock({ requestId: "partial-receipt", expectedVersion: beforeReceipt.version,
+      productId: "26001", receiptKey: beforeReceipt.plans.find(plan => plan.jobId === job.id).receiptKey, jobId: job.id, jobVersion: job.version,
       quantity: 2, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
     const undo = { action: "undo-return", requestId: "undo-received-return", items: [{ id: job.id, version: job.version, quantity: 5, returnRequestId: "mixed-return" }] };
     const reset = { id: job.id, version: job.version, stages: { ...job.stages, finish: { status: "working", assignee: "豊" } }, requestId: "reset-received-finish" };
@@ -417,7 +421,8 @@ for (const [name, factory] of [["server", server], ["MockApi", mock]]) {
       assert.equal(after.orders.some(order => order.jobId === job.id), false);
       if (options.stockPlannedQuantity === 5 || options.customer === "在庫用") {
         assert.equal(after.plans.find(plan => plan.jobId === job.id).quantity, 5, "unreceived replenishment stays actionable after customer completion");
-        const received = await a.receiveFinishedStock({ requestId: "replenish-after-completion", expectedVersion: after.version, jobId: saved.id, jobVersion: saved.version, quantity: 5, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
+        const received = await a.receiveFinishedStock({ requestId: "replenish-after-completion", expectedVersion: after.version,
+          productId: "26001", receiptKey: after.plans.find(plan => plan.jobId === saved.id).receiptKey, jobId: saved.id, jobVersion: saved.version, quantity: 5, date: "2026-10-02", productionDate: "2026-10-02", producers: ["豊"] });
         assert.equal(received.products.find(product => product.id === "26001").stockQuantity, 5);
         assert.equal(received.lots.find(lot => lot.jobId === job.id).quantity, 5);
       }

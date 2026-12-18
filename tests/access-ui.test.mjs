@@ -5,6 +5,13 @@ import vm from "node:vm";
 
 const source = await readFile(new URL("../src/access.js", import.meta.url), "utf8");
 
+test("settings explain that shipment and reopening require editor or above", async () => {
+  const html = await readFile(new URL("../src/index.html", import.meta.url), "utf8");
+  const help = html.match(/<p class="access-settings-help">([^<]+)<\/p>/)[1];
+  assert.match(help, /出荷完了・再開は編集者以上/);
+  assert.doesNotMatch(help, /作業員は[^。]*出荷状態を更新/);
+});
+
 function makeGate({ remembered = false, restore } = {}) {
   const listeners = new Map();
   const elements = Object.fromEntries([

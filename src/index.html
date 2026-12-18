@@ -48,20 +48,23 @@
 
     <header class="app-header">
       <div class="brand-block">
+        <svg class="brand-emblem" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M2 8 16 1l14 7-6 3-8-4-8 4Z M2 11l6 3v5l5 2.5V13l6-3v18.5L16 30 2 23Z M23 15l7-3.5V23l-7 3.5Z"/>
+        </svg>
         <button class="icon-button mobile-nav-button" type="button" data-action="toggle-nav" aria-label="画面メニューを開く" aria-expanded="false">
           <svg aria-hidden="true"><use href="#icon-menu"></use></svg>
         </button>
         <div>
-          <p class="brand-name" translate="no">HAKOBI｜生産工程管理</p>
+          <p class="brand-name" translate="no"><strong>HAKOBI</strong><span>生産工程管理</span></p>
           <p class="brand-context" id="connection-label">接続を確認中</p>
         </div>
       </div>
 
       <div class="header-actions">
-        <button class="button button-secondary" type="button" data-non-worker data-action="open-label-print">
+        <button class="button button-secondary" type="button" data-non-worker data-action="open-label-print" aria-label="ラベル印刷">
           <svg aria-hidden="true"><use href="#icon-print"></use></svg><span>ラベル印刷</span><span class="button-count" data-label-queue-count hidden>0</span>
         </button>
-        <button class="button button-secondary" type="button" data-edit-only hidden data-action="open-import">
+        <button class="button button-secondary" type="button" data-edit-only hidden data-action="open-import" aria-label="注文を取り込む">
           <svg aria-hidden="true"><use href="#icon-scan"></use></svg><span>注文を取り込む</span>
         </button>
         <button class="button button-primary" type="button" data-edit-only hidden data-action="new-order" aria-label="案件を追加">
@@ -88,20 +91,20 @@
             <svg aria-hidden="true"><use href="#icon-print"></use></svg><span>担当・配布表</span>
           </button>
           <button class="nav-item" type="button" data-view="polishing">
-            <svg aria-hidden="true"><use href="#icon-list"></use></svg><span>研磨管理表</span>
+            <svg aria-hidden="true"><use href="#icon-polish"></use></svg><span>研磨管理表</span>
             <span class="nav-count nav-count-neutral" id="polishing-nav-count" hidden>0</span>
           </button>
           <button class="nav-item" type="button" data-view="materials" data-edit-only hidden>
-            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>碓井材料在庫</span>
+            <svg aria-hidden="true"><use href="#icon-layers"></use></svg><span>碓井材料在庫</span>
           </button>
           <button class="nav-item" type="button" data-view="castingStock" data-work-only hidden>
-            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>鋳物在庫</span>
+            <svg aria-hidden="true"><use href="#icon-blocks"></use></svg><span>鋳物在庫</span>
           </button>
           <button class="nav-item" type="button" data-view="colorTailStock" hidden>
-            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>色しっぽ・パイプ在庫</span>
+            <svg aria-hidden="true"><use href="#icon-pipes"></use></svg><span>色しっぽ・パイプ在庫</span>
           </button>
           <button class="nav-item" type="button" data-view="finishedStock" data-edit-only hidden>
-            <svg aria-hidden="true"><use href="#icon-package"></use></svg><span>在庫管理</span>
+            <svg aria-hidden="true"><use href="#icon-shelf"></use></svg><span>製品在庫</span>
           </button>
           <button class="nav-item" type="button" data-view="intake">
             <svg aria-hidden="true"><use href="#icon-inbox"></use></svg><span>取込キュー</span>
@@ -184,25 +187,35 @@
 
       <section class="view ledger-view is-active" data-view-panel="orders" aria-labelledby="orders-title">
         <div class="ledger-toolbar">
-          <h1 id="orders-title" class="sr-only">工程一覧</h1><div class="ledger-navigation-slot"></div><span class="ledger-result-count" id="orders-result-count"></span>
-          <div class="ledger-zoom" role="group" aria-label="一覧の表示倍率" title="表をピンチ、またはCtrl＋ホイールで拡大縮小。倍率欄の上ではホイールだけでも調整できます。">
-            <label class="ledger-scale-field"><input type="number" inputmode="numeric" min="40" max="160" step="1" value="100" data-ledger-scale aria-label="表示倍率（%）"><span>%</span></label>
-            <button type="button" data-ledger-zoom="fit" data-ledger-rows="33" aria-pressed="true">33製品</button><button type="button" data-ledger-zoom="fit" data-ledger-rows="23" aria-pressed="false">23製品（簡易view）</button><button type="button" data-ledger-zoom="progress" aria-pressed="false" title="品名・連番・5工程だけを160%で表示">拡大（160%）</button>
+          <h1 id="orders-title" class="sr-only">工程一覧</h1>
+          <div class="ledger-navigation-slot"></div>
+          <div class="ledger-tools">
+            <label class="ledger-search">
+              <svg aria-hidden="true"><use href="#icon-search"></use></svg>
+              <input id="orders-search" name="ordersQuery" type="search" enterkeyhint="search" aria-label="得意先・品名・分類・連番・担当で検索" placeholder="連番・品名で検索…" autocomplete="off">
+            </label>
+            <details class="ledger-filters"><summary><svg aria-hidden="true"><use href="#icon-tune"></use></svg>絞り込み<span>・並び順</span></summary>
+              <div class="filter-row filter-row-wide">
+                <label class="select-field"><span class="filter-field-label">工程</span><select id="orders-stage-filter"><option value="all">すべての工程</option><option value="welding">溶接</option><option value="base">元作り</option><option value="grinding">浮き止め～立ち上がり</option><option value="heat">厚みとり</option><option value="finish">仕上げ</option><option value="polishing">研磨中</option></select></label>
+                <label class="select-field"><span class="filter-field-label">状況</span><select id="orders-attention-filter"><option value="all">すべての状況</option><option value="production">製作中</option><option value="due">納期注意</option></select></label>
+                <fieldset class="workspace-sort"><legend>並び順（第1 → 第2 → 第3条件）</legend><div class="workspace-sort-grid">
+                  <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第1条件</span><select id="orders-sort"><option value="customer" selected>得意先</option><option value="product">品名</option><option value="productCode">製品番号</option><option value="serial">連番</option><option value="due">納期</option><option value="quantity">数量</option><option value="updated">更新日</option><option value="priority">優先・納期・残工程順</option><option value="category">大分類</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort-direction" aria-label="第1条件の向き"><option value="asc">昇順</option><option value="desc" selected>降順</option></select></label></div>
+                  <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第2条件</span><select id="orders-sort2"><option value="none">なし</option><option value="serial" selected>連番</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort2-direction" aria-label="第2条件の向き"><option value="asc" selected>昇順</option><option value="desc">降順</option></select></label></div>
+                  <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第3条件</span><select id="orders-sort3"><option value="none" selected>なし</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort3-direction" aria-label="第3条件の向き"><option value="asc" selected>昇順</option><option value="desc">降順</option></select></label></div>
+                </div><p>得意先は田中を先頭、在庫を末尾にします。同じ条件は1回だけ指定できます。</p></fieldset>
+                <button type="button" class="button button-primary" id="orders-show-results">結果を見る</button>
+              </div>
+            </details>
+            <span class="ledger-result-count" id="orders-result-count"></span>
+            <div class="ledger-zoom" role="group" aria-label="一覧の表示倍率" title="表をピンチ、またはCtrl＋ホイールで拡大縮小。倍率欄の上ではホイールだけでも調整できます。">
+              <label class="ledger-scale-field"><input type="number" inputmode="numeric" min="40" max="160" step="1" value="100" data-ledger-scale aria-label="表示倍率（%）"><span>%</span></label>
+              <button type="button" data-ledger-zoom="fit" data-ledger-rows="33" aria-pressed="true">33製品</button>
+              <button type="button" data-ledger-zoom="fit" data-ledger-rows="23" aria-pressed="false" aria-label="23製品（簡易表示）">23製品<span>（簡易）</span></button>
+              <button type="button" data-ledger-zoom="progress" aria-pressed="false" title="品名・連番・5工程だけを160%で表示">拡大（160%）</button>
+            </div>
           </div>
         </div>
         <section class="panel full-list-panel">
-          <details class="ledger-filters"><summary>検索・絞り込み・並び順</summary>
-          <div class="filter-row filter-row-wide">
-            <label class="search-field"><span class="filter-field-label">検索</span><svg aria-hidden="true"><use href="#icon-search"></use></svg><input id="orders-search" type="search" placeholder="得意先・品名・分類・連番・担当" autocomplete="off"></label>
-            <label class="select-field"><span class="filter-field-label">工程</span><select id="orders-stage-filter"><option value="all">すべての工程</option><option value="welding">溶接</option><option value="base">元作り</option><option value="grinding">浮き止め～立ち上がり</option><option value="heat">厚みとり</option><option value="finish">仕上げ</option><option value="polishing">研磨中</option></select></label>
-            <label class="select-field"><span class="filter-field-label">状況</span><select id="orders-attention-filter"><option value="all">すべての状況</option><option value="production">製作中</option><option value="due">納期注意</option></select></label>
-            <fieldset class="workspace-sort"><legend>並び順（第1 → 第2 → 第3条件）</legend><div class="workspace-sort-grid">
-              <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第1条件</span><select id="orders-sort"><option value="customer" selected>得意先</option><option value="product">品名</option><option value="productCode">製品番号</option><option value="serial">連番</option><option value="due">納期</option><option value="quantity">数量</option><option value="updated">更新日</option><option value="priority">優先・納期・残工程順</option><option value="category">大分類</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort-direction" aria-label="第1条件の向き"><option value="asc">昇順</option><option value="desc" selected>降順</option></select></label></div>
-              <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第2条件</span><select id="orders-sort2"><option value="none">なし</option><option value="serial" selected>連番</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort2-direction" aria-label="第2条件の向き"><option value="asc" selected>昇順</option><option value="desc">降順</option></select></label></div>
-              <div class="workspace-sort-level"><label class="select-field"><span class="filter-field-label">第3条件</span><select id="orders-sort3"><option value="none" selected>なし</option></select></label><label class="select-field"><span class="filter-field-label">向き</span><select id="orders-sort3-direction" aria-label="第3条件の向き"><option value="asc" selected>昇順</option><option value="desc">降順</option></select></label></div>
-            </div><p>得意先は田中を先頭、在庫を末尾にします。同じ条件は1回だけ指定できます。</p></fieldset>
-          </div>
-          </details>
           <div id="orders-workspace"></div>
         </section>
       </section>
@@ -325,7 +338,7 @@
 
       <section class="view finished-stock-view" data-view-panel="finishedStock" aria-labelledby="finished-stock-title" hidden>
         <div class="page-heading material-heading inventory-heading">
-          <h1 id="finished-stock-title">在庫管理</h1>
+          <h1 id="finished-stock-title">製品在庫</h1>
           <div class="inventory-switch" role="group" aria-label="在庫の種類">
             <button class="button button-secondary" type="button" data-inventory-kind="tezoe" aria-controls="inventory-tezoe" aria-pressed="true" translate="no">Tezoe</button>
             <button class="button button-secondary" type="button" data-inventory-kind="colorTail" aria-controls="inventory-in-house-color-tail" aria-pressed="false">色しっぽ</button>
@@ -335,6 +348,7 @@
         </div>
         <section id="inventory-tezoe" data-inventory-pane="tezoe" aria-label="Tezoe製品在庫">
           <p id="finished-stock-status" class="material-status" role="status" aria-live="polite"></p>
+          <div id="finished-stock-retries" class="material-actions" hidden></div>
           <section class="panel material-panel" aria-labelledby="finished-stock-overview-title">
             <div class="material-section-heading"><h2 id="finished-stock-overview-title">種類ごとの在庫と見込</h2><span>単位：丁</span></div>
             <div class="finished-stock-toolbar"><label class="field"><span>在庫見込の基準日</span><input id="finished-stock-asof" type="date" required></label><p>確定した受注を自動表示し、現在庫は受注順に確保します。出荷後の残数と、生産・出荷予定を加味した見込を確認できます。</p></div>
@@ -429,7 +443,9 @@
           <h1 id="completed-title" class="sr-only">完成品リスト</h1><div class="ledger-navigation-slot"></div>
           <div class="ledger-zoom" role="group" aria-label="完成品リストの表示倍率" title="表をピンチ、またはCtrl＋ホイールで拡大縮小。倍率欄の上ではホイールだけでも調整できます。">
             <label class="ledger-scale-field"><input type="number" inputmode="numeric" min="40" max="160" step="1" value="100" data-ledger-scale aria-label="表示倍率（%）"><span>%</span></label>
-            <button type="button" data-ledger-zoom="fit" data-ledger-rows="33" aria-pressed="true">33製品</button><button type="button" data-ledger-zoom="fit" data-ledger-rows="23" aria-pressed="false">23製品（簡易view）</button><button type="button" data-ledger-zoom="progress" aria-pressed="false" title="品名・連番・5工程と出荷欄を160%で表示">拡大（160%）</button>
+            <button type="button" data-ledger-zoom="fit" data-ledger-rows="33" aria-pressed="true">33製品</button>
+            <button type="button" data-ledger-zoom="fit" data-ledger-rows="23" aria-pressed="false" aria-label="23製品（簡易表示）">23製品<span>（簡易）</span></button>
+            <button type="button" data-ledger-zoom="progress" aria-pressed="false" title="品名・連番・5工程と出荷欄を160%で表示">拡大（160%）</button>
           </div>
         </div>
         <div class="finished-list-scroll" tabindex="0" role="region" aria-label="完成品リスト。上から出荷待ち、出荷済みの順に表示します">
@@ -489,7 +505,7 @@
             <p>所有者：<span id="access-admin-email"></span>（常に管理者として利用できます）</p>
             <div id="access-users" class="access-user-list" aria-label="許可されたアカウント"></div>
             <div class="settings-save-actions"><button class="button button-secondary" type="button" id="add-access-user">アカウントを追加</button><button class="button button-secondary" type="button" id="reload-access-settings">保存済みを再読み込み</button><button class="button button-primary" type="submit">利用アカウントを保存</button></div>
-            <p class="access-settings-help">作業員は工程・配布担当・出荷状態を更新でき、設定には表示モードだけが表示されます。編集者は研磨管理、案件の追加・編集や取込キューも操作できます。管理者は利用者と共有設定も管理でき、閲覧のみは検索・絞り込み・印刷ができます。削除や権限変更は次の操作から反映されます。</p>
+            <p class="access-settings-help">作業員は工程・配布担当・鋳物在庫・色しっぽ・パイプ在庫を更新できます。設定には表示モードだけが表示されます。出荷完了・再開は編集者以上が行えます。編集者は研磨管理、案件の追加・編集や取込キューも操作できます。管理者は利用者と共有設定も管理でき、閲覧のみは検索・絞り込み・印刷ができます。削除や権限変更は次の操作から反映されます。</p>
             <p id="access-settings-status" class="settings-save-status" role="status"></p>
             <p id="access-mail-readiness" class="settings-save-status" role="status"></p>
             <a id="access-mail-authorization-link" class="button button-secondary" target="_blank" rel="noopener noreferrer" hidden>メール送信権限を確認<span class="sr-only">（別タブ）</span></a>
@@ -840,6 +856,12 @@
       <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
       <symbol id="icon-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m4 17 5-5 4 4 2-2 5 5"/></symbol>
       <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+      <symbol id="icon-tune" viewBox="0 0 24 24"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></symbol>
+      <symbol id="icon-polish" viewBox="0 0 24 24"><circle cx="10" cy="14" r="7"/><circle cx="10" cy="14" r="2"/><path d="m18 2 1.1 3L22 6l-2.9 1-1.1 3-1-3-3-1 3-1z"/></symbol>
+      <symbol id="icon-layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+      <symbol id="icon-blocks" viewBox="0 0 24 24"><path d="M2 20h20l-2-7H4zM6 10h12l-2-6H8zM12 13v7"/></symbol>
+      <symbol id="icon-pipes" viewBox="0 0 24 24"><circle cx="7" cy="17" r="4"/><path d="m4 14 10-10a4 4 0 0 1 6 6L10 20"/></symbol>
+      <symbol id="icon-shelf" viewBox="0 0 24 24"><path d="M3 21V4h18v17M3 12h18M3 19h18M8 12V8h8v4M12 19v-7"/></symbol>
       <symbol id="icon-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v4M12 17h.01"/></symbol>
       <symbol id="icon-edit" viewBox="0 0 24 24"><path d="m4 20 4-.8L19 8.2 15.8 5 4.8 16 4 20Z"/><path d="m14.5 6.3 3.2 3.2"/></symbol>
       <symbol id="icon-print" viewBox="0 0 24 24"><path d="M7 8V3h10v5M7 17H5a2 2 0 0 1-2-2v-4a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v4a2 2 0 0 1-2 2h-2"/><path d="M7 14h10v7H7zM17 11h.01"/></symbol>

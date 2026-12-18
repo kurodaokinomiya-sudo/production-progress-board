@@ -9,6 +9,18 @@ const sources = await Promise.all(["Config.gs", "Parser.gs", "Repository.gs"].ma
 ));
 
 const fixedNow = "2026-09-24T03:04:05.000Z";
+
+test("customer names use measured widths for preview and print and longer names can wrap", async () => {
+  const app = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
+  const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
+  const layout = vm.runInNewContext(app.slice(app.indexOf("function labelCustomerLayout"), app.indexOf("function labelDueMonth")) + "\nlabelCustomerLayout");
+  assert.match(layout(8), /--customer-lines: 1; --customer-columns: 8/);
+  assert.match(layout(15.5), /--customer-lines: 2; --customer-columns: 9/);
+  assert.match(layout(30), /--customer-lines: 4/);
+  assert.match(app, /\.label-customer, \.label-product-name, \.label-spec-value/);
+  assert.match(css, /\.label-print-sheet \.label-customer\s*\{[^}]*var\(--customer-fit\)/);
+  assert.match(css, /\.label-customer\s*\{[^}]*word-break: break-all/);
+});
 class FixedDate extends Date {
   constructor(...args) { super(...(args.length ? args : [fixedNow])); }
 }

@@ -132,6 +132,96 @@ test("弱弯・下向 variants are excluded only when family, code and shape agr
   }
 });
 
+test("P1-04 abbreviated, bracketed and contradictory directions cannot allocate or bypass review", () => {
+  const h = harness(), resolve = h.context.MaterialInventory.resolve;
+  for (const [code, suffix, shape = ""] of [
+    ["CK001", "（直下）"], ["CK002", "【直 上】"], ["ＣＫ０１１", "(弱 弯　下)"],
+    ["CK012", "（弱彎･上）"], ["CK021", "強湾(下)"], ["CK022", "強弯上3mm"],
+    ["CK011", "（弱弯下）", "弱弯・上向"], ["CK011", "（弱弯上）", "弱弯下"],
+    ["CK001", "直〔下〕", ""], ["CK011", "弱弯『下』", ""], ["CK012", "弱弯《上》", ""],
+    ["CK012", "（弱弯下）", "直下"], ["CK012", "", "弱弯上／下"], ["", "（直下）", "直上"],
+    ["CK012", "（上下）"], ["CK011", "（下上）"],
+  ]) {
+    const result = resolve(order({ product: "慈大式 彫骨器" + suffix, productCode: code, specShape: shape }));
+    assert.equal(result.target, true, code + suffix);
+    assert.equal(result.materialId, "", code + suffix);
+    assert.equal(result.shapeConflict, true, code + suffix);
+  }
+  for (const code of ["26012", ""]) {
+    assert.equal(resolve(order({ product: "Tezoe スタンツェ（弱弯下）", productCode: code, specShape: "" })).target, false);
+  }
+  assert.equal(resolve(order({ product: "Tezoe スタンツェ（弱弯上）", productCode: "26012", specShape: "" })).shapeConflict, true);
+  assert.equal(resolve(order({ product: "慈大式 彫骨器（直下）", productCode: "CK002", specShape: "" })).materialId, "CK002");
+});
+
+test("P1-04 manual, single and bulk intake retries keep ambiguous orders pending until corrected", () => {
+  const h = harness();
+  const conflict = { product: "慈大式 彫骨器（弱弯下）", productCode: "CK011", specShape: "", quantity: 4 };
+  const manual = h.order({ ...conflict, requestId: "manual-direction" });
+  assert.equal(h.order({ ...conflict, requestId: "manual-direction" }).id, manual.id);
+  const single = h.candidate({ ...conflict, serialNo: "single" });
+  const approved = h.approve(single);
+  assert.equal(h.approve(single).id, approved.id);
+  const items = [
+    h.candidate({ ...conflict, serialNo: "bulk-conflict" }),
+    h.candidate({ ...conflict, productCode: "CK012", serialNo: "bulk-excluded" }),
+  ].map(item => ({ intakeId: item.id, order: item.parsed }));
+  for (let attempt = 0; attempt < 2; attempt++) assert.equal(h.context.approveIntakes({ items }).errors.length, 0);
+  const snapshot = h.context.getSnapshot({});
+  assert.equal(snapshot.jobs.length, 4);
+  assert.equal(snapshot.materialInventory.unresolved.length, 3);
+  assert.equal(snapshot.jobs.every(job => job.specShape === "弱弯・下向" && !job.materials.history.length), true);
+  assert.equal(h.material("CK011").stockQuantity, 12);
+  const correction = { ...manual, product: "慈大式 彫骨器（弱弯上）", specShape: "弱弯上", requestId: "direction-correction" };
+  h.context.saveJob(correction);
+  assert.equal(h.context.saveJob(correction).materials.history.length, 1);
+  assert.equal(h.inventory().unresolved.length, 2);
+  assert.equal(h.material("CK011").stockQuantity, 8);
+  assert.equal(h.inventory().history.filter(event => event.action === "use").length, 1);
+});
+
+test("P1-04 historical charges are held, previewed without writes and settled once on explicit correction", () => {
+  const h = harness();
+  h.context.PropertiesService = { getScriptProperties: () => ({ getProperty: () => "materials-book" }) };
+  const prior = h.order({ productCode: "CK011", specShape: "弱弯" });
+  prior.product = prior.materials.history[0].product = "慈大式 彫骨器（弱弯下）";
+  h.seed([prior]);
+  assert.equal(h.material("CK011").stockQuantity, 8);
+  assert.match(h.inventory().unresolved[0].reason, /既存の引当/);
+  const before = h.writes.length;
+  h.state.role = "editor";
+  assert.throws(() => h.context.previewMaterialDirectionCandidates_(), /ACCESS_DENIED/);
+  h.state.role = "owner";
+  const candidates = h.context.previewMaterialDirectionCandidates_();
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].jobId, prior.id);
+  assert.equal(candidates[0].mismatchedUses[0].id, prior.materials.history[0].id);
+  assert.equal(h.writes.length, before);
+  const saved = h.context.saveJob({ ...prior, requestId: "direction-note", note: "確認中" });
+  const pending = h.context.saveJob({ ...saved, requestId: "direction-quantity", quantity: 6 });
+  assert.deepEqual(copy(pending.materials.history), copy(prior.materials.history));
+  assert.equal(h.material("CK011").stockQuantity, 8);
+  const corrected = { ...pending, requestId: "direction-confirm", productCode: "CK012" };
+  h.context.saveJob(corrected);
+  h.context.saveJob(corrected);
+  assert.equal(h.inventory().unresolved.length, 0);
+  assert.equal(h.material("CK011").stockQuantity, 12);
+  assert.equal(h.inventory().history.filter(event => event.action === "release").length, 1);
+  assert.equal(h.context.previewMaterialDirectionCandidates_()[0].mismatchedUses.length, 1);
+});
+
+test("P1-04 previously unrecognized shorthand never triggers a retroactive deduction on an unrelated edit", () => {
+  const h = harness();
+  h.context.PropertiesService = { getScriptProperties: () => ({ getProperty: () => "materials-book" }) };
+  const prior = h.order({ productCode: "", specShape: "弱弯" });
+  prior.product = "慈大式 彫骨器（弱弯上）";
+  h.seed([prior]);
+  assert.equal(h.context.previewMaterialDirectionCandidates_()[0].allocation.length, 0);
+  const saved = h.context.saveJob({ ...prior, requestId: "direction-no-code", note: "現物照合待ち" });
+  assert.equal(saved.materials.history.length, 0);
+  assert.equal(h.material("CK011").stockQuantity, 12);
+});
+
 test("excluded variants and old empty unresolved baselines never create usage or release events", () => {
   const h = harness(), m = h.context.MaterialInventory;
   for (const [serialNo, input] of [
@@ -406,6 +496,25 @@ function reviewedMaterialOrder({ revision, quantity, receivedQuantity, remaining
   return { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity };
 }
 
+test("P1-02 receipt retry precedes conflict checks, a fresh installment needs the updated remainder", () => {
+  const h = harness();
+  const order = h.context.saveMaterialOrder({ requestId: "purchase-12", materialId: "CK021", orderDate: "2026-10-20", expectedDate: "2026-10-24", quantity: 12 }).orders[0];
+  const payload = { requestId: "first", orderId: order.id, date: "2026-10-23", quantity: 4, note: "分納", expectedOrder: reviewedMaterialOrder(order) };
+  h.state.failFlush = true;
+  assert.throws(() => h.context.receiveMaterialOrder(payload), /reply lost/);
+  const recorded = h.context.receiveMaterialOrder(payload);
+  assert.equal(recorded.orders[0].remainingQuantity, 8);
+  assert.throws(() => h.context.receiveMaterialOrder({ ...payload, note: "再確認" }), /同じリクエストID/);
+  assert.throws(() => h.context.receiveMaterialOrder({ ...payload, requestId: "second" }), /別の端末.*発注残8/);
+  h.context.receiveMaterialOrder({ ...payload, requestId: "second", expectedOrder: reviewedMaterialOrder(recorded.orders[0]) });
+  h.context.receiveMaterialOrder(payload);
+  const final = h.context.getMaterialInventory();
+  assert.equal(final.history.filter(event => event.action === "receive").length, 2);
+  assert.equal(final.orders[0].remainingQuantity, 4);
+  assert.equal(final.orders[0].receivedQuantity, 8);
+  assert.equal(final.materials.find(material => material.id === "CK021").stockQuantity, 8);
+});
+
 test("a material cancellation checks the part of the purchase shown before another terminal edits it", () => {
   const h = harness();
   const original = h.context.saveMaterialOrder({ requestId: "purchase-to-cancel", materialId: "CK001", orderDate: "2026-11-20", expectedDate: "2026-12-02", quantity: 10 }).orders[0];
@@ -443,6 +552,28 @@ test("material cancellations require current receipt totals, preserve prior rece
   assert.throws(() => h.context.cancelMaterialOrder({ ...payload, requestId: "other-terminal-cancel" }), /別の端末で.*発注残0.*取消済7/);
   assert.throws(() => h.context.cancelMaterialOrder({ ...payload, note: "訂正" }), /同じリクエストID/);
   assert.throws(() => h.context.cancelMaterialOrder({ ...payload, expectedOrder: reviewedMaterialOrder(original) }), /同じリクエストID/);
+});
+
+test("a reviewed full order can receive a distinct later delivery but a canceled order cannot", () => {
+  const c = harness().context;
+  const date = "2026-12-14";
+  const purchase = requestId => c.saveMaterialOrder({ requestId, materialId: "CK021", orderDate: date, expectedDate: date, quantity: 12 })
+    .orders.find(order => order.remainingQuantity === 12);
+  const receive = (order, requestId, quantity) => ({ requestId, date, orderId: order.id, quantity, expectedOrder: reviewedMaterialOrder(order) });
+  const first = receive(purchase("order"), "first", 4);
+  c.receiveMaterialOrder(first);
+  const partial = c.receiveMaterialOrder(first).orders[0];
+  const full = c.receiveMaterialOrder(receive(partial, "second", 8)).orders[0];
+  const extra = receive(full, "extra", 2);
+  c.receiveMaterialOrder(extra);
+  const result = c.receiveMaterialOrder(extra);
+  assert.equal(result.orders[0].receivedQuantity, 14);
+  assert.equal(result.orders[0].remainingQuantity, 0);
+  assert.equal(result.history.filter(event => event.action === "receive").length, 3);
+  assert.throws(() => c.receiveMaterialOrder({ ...extra, requestId: "stale" }), /別の端末/);
+  const next = purchase("cancel-me");
+  const canceled = c.cancelMaterialOrder({ ...receive(next, "cancel", 0), note: "不要" }).orders.find(o => o.id === next.id);
+  assert.throws(() => c.receiveMaterialOrder(receive(canceled, "invalid", 2)), /取り消され/);
 });
 
 test("a previously committed cancellation can still retry with its legacy request shape", () => {

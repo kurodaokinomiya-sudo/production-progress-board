@@ -26,9 +26,9 @@ function startColorTailInventory(input) {
 }
 
 function saveColorTailInventoryChange(input) {
-  requireAppAccess_();
+  requireWorkerAccess_();
   return withDocumentLock_(function () {
-    var access = requireAppAccess_();
+    var access = requireWorkerAccess_();
     var ledger = readColorTailStockLedger_();
     var result = ColorTailStock.apply(ledger.opening, ledger.events, input, {
       createdAt: new Date().toISOString(), actor: access.email,

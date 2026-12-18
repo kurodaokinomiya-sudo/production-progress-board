@@ -85,6 +85,34 @@ const fullReturnState = (quantity = 5) => ({ sentQuantity: quantity, returnedQua
   { requestId: "returned", action: "return", quantity, at: "2026-10-01T00:00:00.000Z" },
 ] });
 
+test("reducing 5 to 3 after 3 returns never promotes a legacy finish or permits shipment before explicit completion", () => {
+  for (const status of ["working", "done"]) {
+    role = "editor";
+    const job = fixture(harness().context, "OLD", { quantity: 5, polishing: fullReturnState(3) });
+    job.stages.finish = { status, assignee: "望" };
+    const h = harness([job]), c = h.context;
+    const changed = { ...job, quantity: 3, stages: { ...job.stages, finish: { ...job.stages.finish, status: "done" } } };
+    assert.throws(() => c.saveJob({ ...changed, shippingStatus: "shipped" }), /最終仕上げ/);
+    if (status === "working") assert.throws(() => c.saveJob(changed), /数量訂正/);
+    role = "worker";
+    assert.throws(() => c.saveJobProcess({ id: job.id, version: 1, stages: { ...job.stages, finish: { status: "working", assignee: "望" } }, shippingStatus: "shipped" }), /EDITOR_REQUIRED/);
+    role = "editor";
+    c.saveJob({ ...job, quantity: 3 });
+    const [edited] = h.jobs();
+    assert.equal(edited.stages.finish.status, "working");
+    assert.equal(edited.stages.finish.assignee, "望");
+    assert.equal(edited.polishing.returnedQuantity, 3);
+    assert.throws(() => c.saveJob({ ...edited, shippingStatus: "shipped" }), /最終仕上げ/);
+    role = "worker";
+    const finished = c.saveJobProcess({ id: job.id, version: edited.version, stages: { finish: { status: "done", assignee: "望" } } });
+    role = "editor";
+    const shipped = c.saveJob({ ...finished, shippingStatus: "shipped" });
+    const reopened = c.saveJob({ ...shipped, shippingStatus: "waiting" });
+    assert.equal(reopened.stages.finish.status, "done");
+    assert.throws(() => c.saveJob({ ...reopened, quantity: 5 }), /研磨/);
+  }
+});
+
 test("historical shipped jobs without polishing history accept quantity corrections and retain completion", () => {
   const seed = harness();
   const makeLegacy = (id, completedAt) => fixture(seed.context, id, {

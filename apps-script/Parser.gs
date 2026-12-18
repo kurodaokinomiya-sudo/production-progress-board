@@ -400,9 +400,9 @@ function labeledMeasurement_(text, labels) {
 }
 
 function inferShapeFromProductName_(text) {
-  var compact = String(text || "").replace(/\s+/g, "");
-  var compound = compact.match(/((?:強|弱)[弯湾彎])[・/、,\-]*(上向(?:き)?|下向(?:き)?)/);
-  if (compound) return compound[1].replace(/[湾彎]/g, "弯") + "・" + compound[2].replace(/き$/, "");
+  var compact = String(text || "").normalize("NFKC").replace(/\s+/g, "");
+  var compound = compact.match(/([強弱][弯湾彎曲]|直)[()<>{}\[\]【】「」〈〉〔〕『』《》〖〗〘〙〚〛・/、,。:-]*([上下])/);
+  if (compound) return compound[1] === "直" ? "直" + compound[2] + "向" : compound[1].replace(/[湾彎曲]/g, "弯") + "・" + compound[2] + "向";
   var jawMatch = compact.match(/[<〈]([^<>〈〉]{1,20}爪)[>〉]/);
   if (jawMatch) return jawMatch[1];
   if (/上向(?:き)?左(?:カーブ|曲)/.test(compact)) return "上曲左";

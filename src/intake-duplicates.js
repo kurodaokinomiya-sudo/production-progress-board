@@ -174,8 +174,19 @@ var IntakeDuplicates = (function () {
     };
   }
 
-  function inspectManual(order, jobs) {
-    return inspect({ order: order, jobs: jobs });
+  function identityChanged(order, previous) {
+    if (!previous) return true;
+    var current = identity(order), before = identity(previous);
+    return Object.keys(current).some(function(field) { return key(current[field]) !== key(before[field]); });
+  }
+
+  function inspectManual(order, jobs, previous) {
+    var others = previous ? jobs.filter(function(job) { return text(job.id) !== text(previous.id); }) : jobs;
+    var result = inspect({ order: order, jobs: others });
+    if (previous && result.matches.length) {
+      result.duplicateSignature = "job-edit-v1:" + hash(JSON.stringify([previous.id, previous.version, result.duplicateSignature]));
+    }
+    return result;
   }
 
   function decisionAccepted(duplicate, decision) {
@@ -184,7 +195,7 @@ var IntakeDuplicates = (function () {
   }
 
   return Object.freeze({
-    identity: identity, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision,
+    identity: identity, identityChanged: identityChanged, reasons: reasons, inspect: inspect, decisionAccepted: decisionAccepted, reviewRevision: reviewRevision,
     approvalOrder: approvalOrder, approvalContent: approvalContent, approvalChoices: approvalChoices,
     approvalSignature: approvalSignature, approvalFromSignature: approvalFromSignature, inspectManual: inspectManual,
     approvalConflictMessage: approvalConflictMessage

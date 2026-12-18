@@ -247,7 +247,7 @@ test("lost response retains failed draft and retries committed event once with t
   assert.equal(h.fields.quantity.value, "5"); assert.equal(h.fields.note.value, "現物確認");
   await h.submit();
   assert.equal(h.calls.mutations[0].requestId, h.calls.mutations[1].requestId);
-  assert.equal(h.calls.mutations[1].expectedVersion, 1);
+  assert.deepEqual(h.calls.mutations[1], h.calls.mutations[0]);
   assert.equal(h.snapshot().version, 1); assert.equal(h.snapshot().products[0].stockQuantity, 5);
   assert.equal(h.dialog.open, false);
 });
@@ -476,6 +476,102 @@ test("editing a customer's completion date keeps automatic allocations and any e
   assert.equal(order().completionDate, job.dueDate);
   assert.equal(h.snapshot().productions[0].dueDate, job.dueDate);
 });
+
+function receiptHarness() {
+  const h = harness();
+  const job = { id: "receipt", version: 4, product: "Tezoe スタンツェ 直上", productCode: "26001", serialNo: "A001",
+    customer: "合成", quantity: 10, stockPlannedQuantity: 5, stages: { finish: { status: "done", assignee: "豊" } },
+    polishing: { sentQuantity: 10, returnedQuantity: 10 } };
+  h.setJobs([job]);
+  return { h, job };
+}
+
+for (const [label, edit, summary] of [
+  ["product", { product: "Tezoe スタンツェ 直下", productCode: "26002", serialNo: "B002" }, /B002.*26002.*直下/],
+  ["serial", { serialNo: "B003" }, /B003/],
+  ["assignment", { stages: { finish: { status: "done", assignee: "幹" } } }, /製造担当 幹/],
+  ["remainder", { stockPlannedQuantity: 3 }, /入庫可能残数3丁/],
+]) {
+  test(`P1-01 changed ${label} must be reviewed after conflict and reopen before accepting a receipt`, async () => {
+    const { h, job } = receiptHarness();
+    await h.ready(); await h.open("receive", { jobId: job.id });
+    h.fields.quantity.value = "2";
+    const updated = { ...job, ...edit, version: 5 };
+    h.setJobs([updated]);
+    await h.submit();
+    assert.match(h.get("#finished-stock-form-status").textContent, summary);
+    assert.equal(h.fields.producers.value, updated.stages.finish.assignee);
+    assert.equal(h.snapshot().history.length, 0);
+    assert.throws(() => h.commit("receive", { ...h.calls.mutations[0], jobVersion: 5, productId: updated.productCode }), /入庫対象/);
+    await h.close(); await h.open("receive", { jobId: job.id });
+    assert.match(h.get("#finished-stock-form-status").textContent, summary);
+    assert.equal(h.get("#finished-stock-submit").textContent, "最新情報を反映する");
+    await h.submit();
+    assert.equal(h.calls.mutations.length, 1);
+    assert.equal(h.fields.producers.value, updated.stages.finish.assignee);
+    assert.equal(h.fields.quantity.value, "2");
+    await h.submit();
+    assert.equal(h.calls.mutations[1].productId, updated.productCode);
+    assert.equal(h.snapshot().history.length, 1);
+    assert.equal(h.snapshot().lots[0].serialNo, updated.serialNo);
+    assert.equal(h.snapshot().lots[0].productId, updated.productCode);
+    assert.equal(h.snapshot().lots[0].quantity, 2);
+  });
+}
+
+test("P1-01 a second change on passive sync invalidates the previous review, and a missing product ID fails closed", async () => {
+  const { h, job } = receiptHarness();
+  await h.ready(); await h.open("receive", { jobId: job.id });
+  h.fields.quantity.value = "2";
+  h.setJobs([{ ...job, serialNo: "B002", version: 5 }]);
+  await h.ui.refresh({ passive: true });
+  await h.submit();
+  h.setJobs([{ ...job, serialNo: "C003", version: 6 }]);
+  await h.ui.refresh({ passive: true });
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 0);
+  assert.match(h.get("#finished-stock-dialog-kicker").textContent, /C003/);
+  h.setMutation((action, payload) => {
+    assert.throws(() => h.commit(action, { ...payload, productId: undefined }), /入庫対象/);
+    return h.commit(action, payload);
+  });
+  await h.submit();
+  assert.equal(h.snapshot().lots[0].serialNo, "C003");
+});
+
+for (const action of ["opening", "receive", "reverse"]) {
+  for (const committed of [false, true]) {
+    test(`P1-02 ${action} ${committed ? "lost response" : "pre-write failure"} reuses the entire immutable request`, async () => {
+      const { h, job } = receiptHarness();
+      const target = action === "receive" ? { jobId: job.id } : {};
+      if (action === "reverse") {
+        h.commit("opening", { requestId: "seed", expectedVersion: 0, productId: "26001", quantity: 5, date: "2026-10-20", note: "棚卸" });
+        target.eventId = h.snapshot().history[0].id;
+      }
+      await h.ready(); await h.open(action, target);
+      if (action !== "reverse") h.fill();
+      h.fields.note.value = "同一操作";
+      h.setMutation((kind, payload) => {
+        if (committed) h.commit(kind, payload);
+        throw Error("Service execution failed");
+      });
+      await h.submit();
+      assert.equal(h.fields.note.disabled, true);
+      assert.match(h.get("#finished-stock-retries").innerHTML, /未確認/);
+      h.fields.note.value = "備考訂正";
+      await h.close();
+      await h.open(action, target);
+      assert.equal(h.fields.note.value, "同一操作");
+      if (h.fields.quantity) h.fields.quantity.value = "4";
+      h.setMutation(null);
+      await h.submit();
+      assert.deepEqual(h.calls.mutations[1], h.calls.mutations[0]);
+      assert.equal(h.get("#finished-stock-retries").hidden, true);
+      assert.equal(h.snapshot().history.filter(event => event.action === action).length, 1);
+      assert.equal(h.snapshot().products[0].stockQuantity, action === "reverse" ? 0 : 5);
+    });
+  }
+}
 
 function shipmentHarness(quantity = 5) {
   const h = harness();

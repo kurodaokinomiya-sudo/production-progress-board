@@ -49,24 +49,31 @@ var MaterialInventory = (function () {
   function checkExpectedRevision(expected, actual, target) {
     if (expected !== undefined && text(expected) !== actual) fail("別の端末で" + target + "が更新されました。画面を更新してからやり直してください。");
   }
-  function checkCancellationOrder(expected, order) {
-    if (!expected || !text(expected.revision)) fail("画面を更新してから、取り消す発注残を確認してください。");
+  function checkReviewedOrder(expected, order) {
+    if (!expected || !text(expected.revision)) fail("画面を更新してから、発注残を確認してください。");
     var fields = ["revision", "quantity", "receivedQuantity", "remainingQuantity", "canceledQuantity"];
     if (fields.some(function (name) { return expected[name] !== order[name]; })) {
       fail("別の端末で発注状況が更新されました。最新の数量は発注" + order.quantity + "、入庫済" + order.receivedQuantity +
         "、発注残" + order.remainingQuantity + "、取消済" + order.canceledQuantity + "セットです。閉じて最新の発注内容を確認してください。");
     }
-    if (order.remainingQuantity <= 0) fail("取り消せる発注残がありません。");
   }
   function shapeParts(value) {
-    var valueKey = key(value), curves = [], directions = [];
+    // A closing bracket is also a token boundary, e.g. CK011（弱弯下）.
+    // Keep *all* directions from the supplied shape and the product name.
+    var valueKey = key(value).replace(/[()<>{}\[\]【】「」〈〉〔〕『』《》〖〗〘〙〚〛・/、,。:-]/g, " ")
+      .replace(/([弱強])\s+([弯湾彎曲])/g, "$1$2"), curves = [], directions = [];
     if (/弱[弯湾彎曲]|weak/.test(valueKey)) curves.push("weak");
     if (/強[弯湾彎曲]|strong/.test(valueKey)) curves.push("strong");
     if (/直(?:型|線|[・･\s]|$|(?=[上下]))|ストレート|straight/.test(valueKey)) curves.push("straight");
-    if (/上向|上(?:型|[・･\s]|$)|\bup\b/.test(valueKey)) directions.push("up");
-    if (/下向|下(?:型|[・･\s]|$)|\bdown\b/.test(valueKey)) directions.push("down");
+    if (/上\s*向|上(?:型|下|\s|$)|(?:直|[弱強][弯湾彎曲]|下)\s*上|\bup\b/.test(valueKey)) directions.push("up");
+    if (/下\s*向|下(?:型|上|\s|$)|(?:直|[弱強][弯湾彎曲]|上)\s*下|\bdown\b/.test(valueKey)) directions.push("down");
     return { curve: curves.length === 1 ? curves[0] : "", direction: directions.length === 1 ? directions[0] : "", ambiguous: curves.length > 1 || directions.length > 1 };
   }
+  function shapeMismatch(shape, materialId) {
+    var expected = SHAPES[materialId];
+    return shape.ambiguous || !expected || !!(shape.curve && shape.curve !== expected[0] || shape.direction && shape.direction !== expected[1]);
+  }
+  function conflictsWithMaterial(value, materialId) { return shapeMismatch(shapeParts(value), materialId); }
   var PRODUCT_FIELDS = ["customer", "product", "productCode", "specLength", "specShape", "bladeWidth"];
   function productIdentity(job) {
     var result = {};
@@ -140,7 +147,8 @@ var MaterialInventory = (function () {
     if (/^260/.test(code) && family !== "tezoe") return unresolved("260系番号はTezoe製品名の確認が必要です。");
     if (family === "tezoe" && /^CK/.test(code) || family === "jikei" && /^260/.test(code)) return unresolved("製品番号と製品名の組み合わせを確認してください。");
     var shape = shapeParts(text(job.specShape) + " " + product);
-    if (shape.ambiguous) return unresolved("型・向きが複数あり材料を特定できません。");
+    function shapeConflict(reason) { return Object.assign(unresolved(reason), { shapeConflict: true }); }
+    if (shape.ambiguous) return shapeConflict("型・向きが複数あり材料を特定できません。");
     // Weak-bend-down products do not currently consume any material in this
     // inventory. Keep conflicting codes/specifications in the confirmation flow.
     var excludedWeakDownCode = code === "CK012" || code === "26012";
@@ -149,18 +157,21 @@ var MaterialInventory = (function () {
         (!code && family && weakDown)) {
       return { materialId: "", quantity: 0, target: false, reason: "弱弯・下向は現在の材料在庫の対象外です。" };
     }
+    if (excludedWeakDownCode) return shapeConflict("製品番号と型・向きが一致しません。");
     var materialId = CODE_MAP[code] || "";
     if (code && !materialId) return unresolved("この製品番号の材料は未登録です。自動で代用しません。");
     if (!materialId && family && shape.curve && shape.direction) {
       materialId = Object.keys(SHAPES).filter(function (id) { return SHAPES[id][0] === shape.curve && SHAPES[id][1] === shape.direction && (family === "tezoe" ? id !== "CK002" : id !== "TEZOE26002"); })[0] || "";
     }
     if (!materialId) return unresolved("型・向きまたは製品番号を確認してください。");
-    if (shape.curve && shape.curve !== SHAPES[materialId][0] || shape.direction && shape.direction !== SHAPES[materialId][1]) return unresolved("製品番号と型・向きが一致しません。");
+    if (shapeMismatch(shape, materialId)) return shapeConflict("製品番号と型・向きが一致しません。");
     var quantity = Number(job.quantity);
     if (job.quantity === "" || job.quantity === null || job.quantity === undefined || typeof job.quantity === "boolean" || !Number.isSafeInteger(quantity) || quantity < 0 || quantity > 1000000) return unresolved("材料使用数を計算するため数量を整数で確認してください。");
     return { materialId: materialId, quantity: quantity, target: true, reason: "" };
   }
-  function allocationFor(job, excludedProducts) { var resolved = resolve(job, excludedProducts); return resolved.materialId && resolved.quantity ? [{ materialId: resolved.materialId, quantity: resolved.quantity }] : []; }
+  function allocationFromResolution(resolved) {
+    return resolved.materialId && resolved.quantity ? [{ materialId: resolved.materialId, quantity: resolved.quantity }] : [];
+  }
   function normalizeAllocation(value) {
     if (!Array.isArray(value)) fail("案件の材料割当が不正です。");
     var seen = {};
@@ -208,8 +219,9 @@ var MaterialInventory = (function () {
     var at = text(options.at) || new Date().toISOString(), state = jobState(previous);
     if (!state) {
       var historical = previous || (options.baselineOnly ? next : null);
-      state = { version: 1, baseline: { allocation: historical ? allocationFor(historical) : [], at: at }, allocation: historical ? allocationFor(historical) : [], history: [], requests: [] };
       var historicResolution = historical && resolve(historical);
+      var openingAllocation = historical ? allocationFromResolution(historicResolution) : [];
+      state = { version: 1, baseline: { allocation: openingAllocation, at: at }, allocation: clone(openingAllocation), history: [], requests: [] };
       if (historicResolution && historicResolution.target && !historicResolution.materialId) {
         var historicQuantity = Number(historical.quantity);
         state.baseline.unresolvedTargetQuantity = historical.quantity !== "" && historical.quantity !== null && historical.quantity !== undefined && typeof historical.quantity !== "boolean" && Number.isSafeInteger(historicQuantity) && historicQuantity >= 0 && historicQuantity <= 1000000 ? historicQuantity : null;
@@ -235,7 +247,11 @@ var MaterialInventory = (function () {
         delete state.baseline.unresolvedTargetQuantity;
       } else if (!clarified.target) delete state.baseline.unresolvedTargetQuantity;
     }
-    var nextAllocation = allocationFor(next, options.exclusions), before = {}, after = {};
+    // Never undo a historic charge on an ambiguous correction or unrelated edit.
+    // Once the conflict is resolved, calculate the delta from the held allocation.
+    var resolution = resolve(next, options.exclusions);
+    var unchanged = previous && ["product", "productCode", "specShape", "quantity"].every(function (field) { return text(previous[field]) === text(next[field]); });
+    var nextAllocation = resolution.shapeConflict || unchanged ? state.allocation : allocationFromResolution(resolution), before = {}, after = {};
     state.allocation.forEach(function (allocation) { before[allocation.materialId] = allocation.quantity; });
     nextAllocation.forEach(function (allocation) { after[allocation.materialId] = allocation.quantity; });
     CATALOG.forEach(function (material) {
@@ -346,8 +362,8 @@ var MaterialInventory = (function () {
     var requestPayload = { action: action }, names = MUTATION_FIELDS[action];
     if (!Array.isArray(names)) fail("不明な材料操作です。");
     names.forEach(function (name) { requestPayload[name] = input[name] === undefined ? "" : input[name]; });
-    // Older cancellation requests can only be replayed when already recorded.
-    if (action === "cancel" && input.expectedOrder !== undefined) requestPayload.expectedOrder = input.expectedOrder;
+    // Preserve the hash of older requests that omitted the reviewed order.
+    if ((action === "cancel" || action === "receive") && input.expectedOrder !== undefined) requestPayload.expectedOrder = input.expectedOrder;
     var requestHash = hash(requestPayload), state = replay(options.events || []), prior = state.requests[requestId];
     if (prior) { if (prior.requestHash !== requestHash) fail("同じリクエストIDで異なる内容は保存できません。"); return { event: null, retry: true }; }
     var note = action === "editOrder" ? "" : text(input.note);
@@ -359,7 +375,8 @@ var MaterialInventory = (function () {
       orderId = text(input.orderId);
       var order = state.orderMap[orderId];
       if (!order) fail("対象の発注が見つかりません。画面を更新してください。");
-      if (action === "cancel") checkCancellationOrder(input.expectedOrder, order);
+      if (action === "cancel" || (action === "receive" && input.expectedOrder !== undefined)) checkReviewedOrder(input.expectedOrder, order);
+      if (action === "cancel" && order.remainingQuantity <= 0) fail("取り消せる発注残がありません。");
       if (order.canceledQuantity > 0) fail("対象の発注は取り消されています。画面を更新してください。");
       materialId = order.materialId;
       if (action === "editOrder") {
@@ -390,8 +407,12 @@ var MaterialInventory = (function () {
     var state = replay(options.events || []), history = state.history.slice(), unresolved = [];
     (options.jobs || []).forEach(function (job) {
       var materials = jobState(job), resolved = resolve(job, options.exclusions);
-      if (materials && !job.archived && resolved.target && !resolved.materialId) unresolved.push(Object.assign({ id: text(job.id), productKey: productKey(job), serialNo: text(job.serialNo), quantity: job.quantity, reason: resolved.reason }, productIdentity(job)));
       if (!materials) return;
+      if (!job.archived && resolved.target && !resolved.materialId) {
+        var held = resolved.shapeConflict && materials.allocation.length > 0;
+        var reason = resolved.reason + (held ? " 既存の引当を維持しています。現物と注文を照合してください。" : "");
+        unresolved.push(Object.assign({ id: text(job.id), productKey: held ? "" : productKey(job), serialNo: text(job.serialNo), quantity: job.quantity, reason: reason }, productIdentity(job)));
+      }
       materials.history.forEach(function (event) { state.quantities[event.materialId] = safeSum(state.quantities[event.materialId], (event.action === "use" ? -1 : 1) * event.quantity); history.push(clone(event)); });
     });
     var materials = catalog().map(function (material) {
@@ -409,6 +430,6 @@ var MaterialInventory = (function () {
     history.sort(function (a, b) { return text(b.at || b.date).localeCompare(text(a.at || a.date)) || text(b.id).localeCompare(text(a.id)); });
     return { materials: materials, orders: state.orders, history: history, unresolved: unresolved, excludedProducts: clone(options.exclusions || []), initializedAt: Object.keys(state.opening).map(function (id) { return state.opening[id].at; }).sort()[0] || "" };
   }
-  return Object.freeze({ catalog: catalog, resolve: resolve, productKey: productKey, exclusions: exclusions, prepareExclusion: prepareExclusion, normalizeState: normalizeState, transitionJob: transitionJob, jobRequestHash: jobRequestHash, findRequest: findRequest, openingEvents: openingEvents, prepareMutation: prepareMutation, snapshot: snapshot, hash: hash });
+  return Object.freeze({ catalog: catalog, resolve: resolve, conflictsWithMaterial: conflictsWithMaterial, productKey: productKey, exclusions: exclusions, prepareExclusion: prepareExclusion, normalizeState: normalizeState, transitionJob: transitionJob, jobRequestHash: jobRequestHash, findRequest: findRequest, openingEvents: openingEvents, prepareMutation: prepareMutation, snapshot: snapshot, hash: hash });
 }());
 if (typeof globalThis !== "undefined") globalThis.MaterialInventory = MaterialInventory;

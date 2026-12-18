@@ -53,6 +53,61 @@ test("stock plan quantities are bounded and supported Tezoe identity is exact", 
   assert.equal(stock.CATALOG.length, 7);
 });
 
+test("standard Tezoe colors are not dimensions, with or without a stock plan", () => {
+  const stock = pureContext();
+  const colors = { 26001: "赤", 26002: "青", 26011: "赤", 26012: "青", 26021: "赤", 26022: "青", 35002: "紫" };
+  for (const entry of stock.CATALOG) {
+    const color = colors[entry.code];
+    assert.equal(entry.identificationColor, color);
+    const other = color === "青" ? "赤" : "青";
+    for (const stockPlannedQuantity of [0, 2]) {
+      const job = productJob({ productCode: entry.code, product: entry.name, specShape: entry.shape, stockPlannedQuantity });
+      for (const bladeWidth of ["", color, "2㎜", "２．０ ＭＭ", "2", "2mm（" + color + "）", color + " 2mm"]) {
+        const order = { ...job, bladeWidth };
+        assert.equal(stock.validateJob(order, null, []), stockPlannedQuantity);
+        const snap = stock.snapshot({ jobs: [order], events: [] });
+        assert.equal(snap.issues.length, 0);
+        assert.equal(snap.orders[0].productId, entry.code);
+        assert.equal(snap.orders[0].quantity, 10 - stockPlannedQuantity);
+        assert.equal(snap.plans.length, stockPlannedQuantity ? 1 : 0);
+      }
+      for (const bladeWidth of [other, color + other, "2mm " + other, "黄", "0mm", "2mm/3mm"]) {
+        const bad = { ...job, bladeWidth };
+        assert.throws(() => stock.validateJob(bad, null, []), /識別色/);
+        const snap = stock.snapshot({ jobs: [bad], events: [] });
+        assert.equal(snap.orders.length + snap.plans.length, 0);
+        assert.equal(snap.issues.length, 1);
+      }
+    }
+  }
+});
+
+test("35002 uses an exact 2mm width on the server and restores an existing order without writing stock", () => {
+  const h = serverHarness();
+  const job = { ...h.job(), customer: "ユフ", product: "Tezoeケリソン", productCode: "35002", specLength: "15cm",
+    specShape: "直　上向", bladeWidth: "2㎜", serialNo: "TEST-127", quantity: 5, polishing: fullReturn(5), stockPlannedQuantity: 0 };
+  h.grids.get(h.context.APP.SHEETS.JOBS)[1] = h.context.jobToRow_(job);
+  const result = h.context.getFinishedStock();
+  assert.equal(result.issues.length, 0);
+  assert.equal(result.orders.length, 1);
+  assert.equal(result.orders[0].jobId, job.id);
+  assert.equal(result.orders[0].serialNo, job.serialNo);
+  assert.equal(result.orders[0].productId, "35002");
+  assert.equal(result.orders[0].quantity, 5);
+  assert.equal(result.products.find(p => p.id === "35002").stockQuantity, 0);
+  assert.equal(result.history.length, 0);
+  for (const stockPlannedQuantity of [0, 1]) {
+    for (const bladeWidth of ["12mm", "2.5㎜", "３ｍｍ（紫）", "紫 1mm"]) {
+      const wrong = { ...job, stockPlannedQuantity, bladeWidth };
+      assert.throws(() => h.context.saveJob(wrong), /35002.*2mm/);
+      const snapshot = h.context.FinishedStock.snapshot({ jobs: [wrong], events: [] });
+      assert.match(snapshot.issues[0].message, /35002.*2mm/);
+      assert.equal(snapshot.orders.length + snapshot.plans.length, 0);
+    }
+  }
+  assert.equal(h.job().bladeWidth, job.bladeWidth);
+});
+
 test("N01 save relevance follows normalized product identity and the previous job", () => {
   const stock = pureContext();
   for (const brand of ["Tezoe", "tezoe", "TEZOE", "Ｔｅｚｏｅ"]) {
@@ -230,6 +285,7 @@ test("custom Tezoe replenishment and order shipment follow the existing stock an
   assert.equal(h.stock.snapshot({ jobs: h.jobs, events: [] }).plans[0].productId, productId);
   h.mutate("schedule", h.input({ jobId: "J-1", jobVersion: 3, orderQuantity: 5, stockQuantity: 2, shipmentMode: "split" }));
   const received = h.mutate("receive", h.input({
+    productId, receiptKey: h.stock.snapshot({ jobs: h.jobs, events: h.events }).plans[0].receiptKey,
     jobId: "J-1", jobVersion: 3, quantity: 5, date: "2026-10-20", productionDate: "2026-10-19", producers: ["河"],
   }));
   assert.equal(received.snapshot.products.find(product => product.id === productId).stockQuantity, 5);
@@ -257,7 +313,7 @@ test("receipts require a ready job, immutable production facts, and cannot excee
     assert.throws(() => h.mutate("receive", h.input({ jobId: "J-1", jobVersion: 3, quantity: 1, date: "2026-10-20", productionDate: "2026-10-19", producers: ["河"] })), /最終仕上げ完了後/);
   }
   h.jobs[0] = productJob({ shippingStatus: "shipped" });
-  const receive = (quantity, requestId) => h.mutate("receive", h.input({ jobId: "J-1", jobVersion: 3, quantity, date: "2026-10-20", productionDate: "2026-10-19", producers: "河・鈴", lotNo: requestId, requestId }));
+  const receive = (quantity, requestId) => h.mutate("receive", h.input({ productId: "26001", receiptKey: h.stock.snapshot({ jobs: h.jobs, events: h.events }).plans[0].receiptKey, jobId: "J-1", jobVersion: 3, quantity, date: "2026-10-20", productionDate: "2026-10-19", producers: "河・鈴", lotNo: requestId, requestId }));
   receive(3, "receive-1");
   receive(2, "receive-2");
   assert.equal(h.stock.snapshot({ jobs: h.jobs, events: h.events }).plans[0].quantity, 0);
@@ -551,7 +607,7 @@ test("lost replies retry the committed event without duplication and stale versi
 test("job saves cannot reduce planned quantity below received lots or change their product identity", () => {
   const h = serverHarness("editor"), job = h.job();
   h.context.openFinishedStock({ expectedVersion: 0, requestId: "opening", productId: "26001", quantity: 1, date: "2026-10-19", note: "初期在庫" });
-  h.context.receiveFinishedStock({ expectedVersion: 1, requestId: "receive", jobId: job.id, jobVersion: job.version, quantity: 2, date: "2026-10-20", productionDate: "2026-10-19", producers: ["豊"] });
+  h.context.receiveFinishedStock({ expectedVersion: 1, productId: "26001", receiptKey: h.context.getFinishedStock().plans[0].receiptKey, requestId: "receive", jobId: job.id, jobVersion: job.version, quantity: 2, date: "2026-10-20", productionDate: "2026-10-19", producers: ["豊"] });
   const latest = h.job();
   assert.throws(() => h.context.saveJob({ ...latest, stockPlannedQuantity: 1, requestId: "too-small" }), /受領済み/);
   assert.throws(() => h.context.saveJob({ ...latest, productCode: "26002", specShape: "直・下向", bladeWidth: "青", requestId: "changed-product" }), /製品番号|型|受領済み/);
@@ -628,7 +684,7 @@ test("stock-only jobs replenish their whole quantity without a customer order or
   assert.equal(snapshot.products[0].stockQuantity, 0);
   assert.throws(() => h.context.saveFinishedStockSchedule({ expectedVersion: 0, requestId: "false-order", jobId: job.id, jobVersion: job.version, orderQuantity: 1, stockQuantity: 1, shipmentMode: "split", shipDate: "", completionDate: "" }), /在庫用の製造/);
   h.context.saveFinishedStockSchedule({ expectedVersion: 0, requestId: "completion-only", jobId: job.id, jobVersion: job.version, orderQuantity: 0, stockQuantity: 0, shipmentMode: "split", shipDate: "", completionDate: "2026-11-25" });
-  snapshot = h.context.receiveFinishedStock({ expectedVersion: 1, requestId: "stock-only-receipt", jobId: job.id, jobVersion: job.version, quantity: 3, date: "2026-10-20", productionDate: "2026-10-19", producers: ["豊"] });
+  snapshot = h.context.receiveFinishedStock({ expectedVersion: 1, productId: "26001", receiptKey: h.context.getFinishedStock().plans[0].receiptKey, requestId: "stock-only-receipt", jobId: job.id, jobVersion: job.version, quantity: 3, date: "2026-10-20", productionDate: "2026-10-19", producers: ["豊"] });
   assert.equal(snapshot.products[0].stockQuantity, 3);
   assert.equal(snapshot.orders.length, 0);
   assert.equal(snapshot.plans[0].quantity, 7);

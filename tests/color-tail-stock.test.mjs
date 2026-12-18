@@ -43,13 +43,13 @@ test("catalog follows the source subdivisions and owner setup requires a count f
   assert.equal(grids.get(name).length, 2);
 });
 
-test("all authorized roles can record inventory, while viewer casting rights and owner setup stay scoped", async () => {
+test("viewers can read inventory but only workers and above may record changes", async () => {
   const { api, grids, name, signIn, state, quantities } = await fixture();
   const change = { type: "use", partId, quantity: 2, date, opId: "operation-viewer", expectedRevision: "" };
   signIn("viewer");
   assert.throws(() => api.startColorTailInventory({ quantities }), /OWNER_REQUIRED/);
   assert.throws(() => api.getCastingInventory(), /WORKER_REQUIRED/);
-  assert.throws(() => api.saveColorTailInventoryChange(change), /開始在庫/);
+  assert.throws(() => api.saveColorTailInventoryChange(change), /WORKER_REQUIRED/);
   signIn("owner");
   api.startColorTailInventory({ quantities });
 
@@ -61,9 +61,20 @@ test("all authorized roles can record inventory, while viewer casting rights and
   assert.equal(state.locked, false);
   api.readAccessContext_ = readAccess;
 
+  checks = 0;
+  api.readAccessContext_ = () => { if (++checks === 2) signIn("viewer"); return readAccess(); };
+  assert.throws(() => api.saveColorTailInventoryChange(change), /WORKER_REQUIRED/);
+  assert.equal(state.locked, false);
+  api.readAccessContext_ = readAccess;
+  for (const type of ["use", "order", "receive", "adjust"]) {
+    assert.throws(() => api.saveColorTailInventoryChange({ ...change, type, quantity: type === "adjust" ? 0 : 2 }), /WORKER_REQUIRED/);
+  }
+  assert.equal(quantityFor(api.getColorTailInventory()), 20);
+  assert.equal(api.getColorTailInventory().history.length, 0);
   let revision = "";
-  for (const [index, role] of ["viewer", "worker", "editor", "admin", "owner"].entries()) {
+  for (const [index, role] of ["worker", "editor", "admin", "owner"].entries()) {
     signIn(role);
+    if (role !== "owner") assert.throws(() => api.startColorTailInventory({ quantities }), /OWNER_REQUIRED/);
     assert.equal(quantityFor(api.getColorTailInventory()), 20 - index * 2);
     const opId = `operation-${role}`;
     const result = api.saveColorTailInventoryChange({ ...change, opId, expectedRevision: revision });
@@ -74,7 +85,23 @@ test("all authorized roles can record inventory, while viewer casting rights and
   signIn(null);
   assert.throws(() => api.getColorTailInventory(), /ACCESS_DENIED/);
   assert.throws(() => api.saveColorTailInventoryChange(change), /ACCESS_DENIED/);
-  assert.equal(grids.get(name).length, 7);
+  assert.equal(grids.get(name).length, 6);
+});
+
+test("a worker can order, receive, use and adjust, and a subsequent viewer sees the same four entries", async () => {
+  const { api, signIn, quantities } = await fixture();
+  api.startColorTailInventory({ quantities });
+  signIn("worker");
+  let expectedRevision = "";
+  for (const [type, quantity, stock] of [["order", 4, 20], ["receive", 4, 24], ["use", 2, 22], ["adjust", 0, 0]]) {
+    const opId = "operation-" + type;
+    const result = api.saveColorTailInventoryChange({ type, quantity, partId, date, opId, expectedRevision });
+    assert.equal(quantityFor(result), stock);
+    expectedRevision = opId;
+  }
+  signIn("viewer");
+  assert.equal(api.getColorTailInventory().history.length, 4);
+  assert.equal(quantityFor(api.getColorTailInventory()), 0);
 });
 
 test("orders do not increase stock, partial receipts retain the remainder, and full or confirmed excess receipts close the order", async () => {

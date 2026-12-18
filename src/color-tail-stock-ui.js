@@ -18,7 +18,7 @@
   const quantityInput = (label, name, min) => input(label, name, "number", "",
     `required min="${min}" max="${Number.MAX_SAFE_INTEGER}" step="1" inputmode="numeric"`);
 
-  function create({ api, today, canUse, canStart, openDialog, closeDialog }) {
+  function create({ api, today, canUse, canRecord, canStart, openDialog, closeDialog }) {
     const doc = root.document;
     const find = (id) => doc.getElementById(id);
     const panel = doc.querySelector("[data-view-panel='colorTailStock']");
@@ -73,7 +73,7 @@
         `${escape(item.name)}${item.detail ? `<small>${escape(item.detail)}</small>` : ""}</th>` +
         `<td role="cell" class="material-number casting-floor material-stock-value"><span class="casting-floor-label" aria-hidden="true">現在庫</span>` +
         `<strong>${quantityLabel(item.quantity)}</strong></td><td role="cell" class="casting-statuses">${orderStatus}</td>` +
-        (initialized ? `<td role="cell" class="casting-row-action"><div class="casting-row-actions">` +
+        (initialized && canRecord() ? `<td role="cell" class="casting-row-action"><div class="casting-row-actions">` +
           `${rowAction(item, "use")}${rowAction(item, order ? "receive" : "order")}${rowAction(item, "adjust")}</div></td>` : "") + "</tr>";
     }
 
@@ -82,6 +82,7 @@
       content.hidden = !snapshot;
       if (!snapshot) { content.replaceChildren(); return; }
       const { initialized, items } = snapshot;
+      const editable = initialized && canRecord();
       const active = doc.activeElement;
       const returnFocus = dialog._returnFocus;
       const restoreActive = content.contains(active) && active.dataset.colorTailSlot;
@@ -93,13 +94,13 @@
       const groups = root.ColorTailStock.GROUPS.map(({ id, label }) => {
         const groupItems = items.filter((item) => item.group === id);
         return `<tbody role="rowgroup"><tr class="color-tail-group-heading" role="row">` +
-          `<th scope="rowgroup" role="rowheader" colspan="${initialized ? 4 : 3}">${escape(label)}</th></tr>` +
+          `<th scope="rowgroup" role="rowheader" colspan="${editable ? 4 : 3}">${escape(label)}</th></tr>` +
           groupItems.map((item) => rowMarkup(item, initialized)).join("") + "</tbody>";
       });
       content.innerHTML = (initialized ? "" : '<p class="casting-source">所有者が開始在庫を登録すると、在庫の操作を記録できます。</p>') +
         '<div class="material-table-wrap casting-table-wrap"><table class="material-table casting-table color-tail-table" role="table" aria-label="色しっぽ・パイプの在庫一覧">' +
         '<thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">品目</th><th scope="col" role="columnheader" class="material-number">現在庫</th>' +
-        '<th scope="col" role="columnheader">発注状況</th>' + (initialized ? '<th scope="col" role="columnheader">操作</th>' : "") +
+        '<th scope="col" role="columnheader">発注状況</th>' + (editable ? '<th scope="col" role="columnheader">操作</th>' : "") +
         `</tr></thead>${groups.join("")}</table></div>`;
       if (restoreActive) replacement(active).focus({ preventScroll: true });
       if (returnFocus?.dataset.colorTailSlot && !returnFocus.isConnected) {
@@ -302,9 +303,9 @@
     async function save(event) {
       event.preventDefault();
       const current = draft;
-      if (!current || current.busy || current.unavailable || !canUse() || (current.type === "opening" && !canStart())) return;
+      if (!current || current.busy || current.unavailable || !canRecord() || (current.type === "opening" && !canStart())) return;
       const currentGeneration = generation;
-      const isCurrent = () => generation === currentGeneration && draft === current && dialog.open && canUse();
+      const isCurrent = () => generation === currentGeneration && draft === current && dialog.open && canRecord();
       const opening = current.type === "opening";
       // A rejected save may leave invalid edits in the form. Refresh remains available before validation.
       const request = current.reload ? null : current.retry || requestFor(current);
@@ -363,6 +364,7 @@
       if (action === "start" && !snapshot.initialized && canStart()) { showOpening(); return; }
       if (!snapshot.initialized) return;
       if (action === "history") { showHistory(); return; }
+      if (!canRecord()) return;
       const item = itemFor(partId);
       if (Object.hasOwn(labels, action) && actionAvailable(item, action)) showEntry(item, action);
     }

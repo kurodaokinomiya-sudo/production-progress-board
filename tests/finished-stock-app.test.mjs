@@ -62,7 +62,7 @@ test("actual receipts and job saves share the lock and stock retries do not dupl
   const saved = await saveFinishedJob(ui, job({ id: "plan-2", requestId: "plan-2", stages: { finish: { status: "done", assignee: "豊" } } }));
   const opening = { requestId: "opening-1", expectedVersion: 0, productId: "26001", quantity: 2, date: "2026-10-01", note: "棚卸確認" };
   await Promise.all([ui.api.openFinishedStock(opening), ui.api.saveJob(job({ id: "parallel", requestId: "parallel", serialNo: "STOCK-LOT-2", stockPlannedQuantity: 0 }))]);
-  const receipt = { requestId: "receipt-1", expectedVersion: 1, jobId: saved.id, jobVersion: saved.version, quantity: 5,
+  const receipt = { productId: "26001", receiptKey: (await ui.api.getFinishedStock()).plans.find(plan => plan.jobId === saved.id).receiptKey, requestId: "receipt-1", expectedVersion: 1, jobId: saved.id, jobVersion: saved.version, quantity: 5,
     date: "2026-10-02", productionDate: "2026-10-01", producers: ["豊"], lotNo: "LOT-1" };
   await ui.api.receiveFinishedStock(receipt);
   const snapshot = await ui.api.receiveFinishedStock(receipt);
@@ -168,7 +168,7 @@ test("stock-only customers replenish the whole manufacturing quantity without re
     assert.equal(before.productions.find(production => production.jobId === saved.id).quantity, 10);
     assert.equal(product(before).orderQuantity, 0);
     assert.equal(ui.finishedStockQuantitySummary(10, 0, customer), `製造10丁は全数を在庫補充として扱います（得意先：${customer}）`);
-    const received = await ui.api.receiveFinishedStock({ requestId: `receive-${customer}`, expectedVersion: 0,
+    const received = await ui.api.receiveFinishedStock({ productId: "26001", receiptKey: before.plans.find(plan => plan.jobId === saved.id).receiptKey, requestId: `receive-${customer}`, expectedVersion: 0,
       jobId: saved.id, jobVersion: saved.version, quantity: 3, date: "2026-10-01", productionDate: "2026-10-01", producers: ["豊"] });
     assert.equal(product(received).stockQuantity, 3);
     assert.equal(received.plans.find(plan => plan.jobId === saved.id).quantity, 7);

@@ -27,7 +27,7 @@ async function startServer(qaMode) {
 }
 
 before(async () => {
-  ({ child, origin } = await startServer(true));
+  ({ server: child, origin } = await startServer(true));
 });
 
 after(async () => {

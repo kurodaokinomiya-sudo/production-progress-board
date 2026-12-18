@@ -5,13 +5,13 @@ var FinishedStock = (function () {
   var MAX_NOTE_LENGTH = 1000;
   var ACTIONS = ["opening", "receive", "ship", "reverse", "schedule", "note"];
   var CATALOG = [
-    { id: "26001", code: "26001", name: "Tezoe スタンツェ 直上", family: "スタンツェ", shape: "直・上向", bladeWidth: "赤" },
-    { id: "26002", code: "26002", name: "Tezoe スタンツェ 直下", family: "スタンツェ", shape: "直・下向", bladeWidth: "青" },
-    { id: "26011", code: "26011", name: "Tezoe スタンツェ 弱弯上", family: "スタンツェ", shape: "弱弯・上向", bladeWidth: "赤" },
-    { id: "26012", code: "26012", name: "Tezoe スタンツェ 弱弯下", family: "スタンツェ", shape: "弱弯・下向", bladeWidth: "青" },
-    { id: "26021", code: "26021", name: "Tezoe スタンツェ 強弯上", family: "スタンツェ", shape: "強弯・上向", bladeWidth: "赤" },
-    { id: "26022", code: "26022", name: "Tezoe スタンツェ 強弯下", family: "スタンツェ", shape: "強弯・下向", bladeWidth: "青" },
-    { id: "35002", code: "35002", name: "Tezoe ケリソン 直上35°", family: "ケリソン", shape: "直・上向35°", bladeWidth: "紫" }
+    { id: "26001", code: "26001", name: "Tezoe スタンツェ 直上", family: "スタンツェ", shape: "直・上向", identificationColor: "赤" },
+    { id: "26002", code: "26002", name: "Tezoe スタンツェ 直下", family: "スタンツェ", shape: "直・下向", identificationColor: "青" },
+    { id: "26011", code: "26011", name: "Tezoe スタンツェ 弱弯上", family: "スタンツェ", shape: "弱弯・上向", identificationColor: "赤" },
+    { id: "26012", code: "26012", name: "Tezoe スタンツェ 弱弯下", family: "スタンツェ", shape: "弱弯・下向", identificationColor: "青" },
+    { id: "26021", code: "26021", name: "Tezoe スタンツェ 強弯上", family: "スタンツェ", shape: "強弯・上向", identificationColor: "赤" },
+    { id: "26022", code: "26022", name: "Tezoe スタンツェ 強弯下", family: "スタンツェ", shape: "強弯・下向", identificationColor: "青" },
+    { id: "35002", code: "35002", name: "Tezoe ケリソン 直上35°", family: "ケリソン", shape: "直・上向35°", identificationColor: "紫", bladeWidthMm: 2 }
   ];
   function text(value) { return String(value === undefined || value === null ? "" : value).trim(); }
   function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -97,6 +97,21 @@ var FinishedStock = (function () {
     var expectedUp = entry.shape.indexOf("上向") >= 0;
     if (directionUp && !expectedUp || directionDown && expectedUp) fail("製品番号と刃向きが一致しません。");
   }
+  function validateCatalogWidth(entry, job, recordedCompletion) {
+    // Legacy orders can carry the identification color alone or alongside a measurement.
+    var value = text(job.bladeWidth).normalize("NFKC");
+    if (!value) return;
+    // Preserve the old color-only acceptance rule for already fulfilled orders.
+    if (recordedCompletion && value.indexOf(entry.identificationColor) >= 0) return;
+    var colors = value.match(/[赤青紫]/g) || [];
+    if (colors.some(function (color) { return color !== entry.identificationColor; })) fail("製品番号と識別色が一致しません。");
+    if (/^[赤青紫]色?$/.test(value)) return;
+    var width = value.replace(/\(([^()]+)\)$/, " $1").trim()
+      .replace(/^[赤青紫]色?\s*[・\/]?|[・\/]?\s*[赤青紫]色?$/, "").trim();
+    var match = width.match(/^(\d+(?:\.\d+)?)\s*(?:mm|ミリ)?$/i);
+    if (!match || colors.length > 1 || !isFinite(Number(match[1])) || Number(match[1]) <= 0) fail("刃幅または識別色を確認してください。");
+    if (entry.bladeWidthMm && Number(match[1]) !== entry.bladeWidthMm) fail("製品番号" + entry.code + "の刃幅は" + entry.bladeWidthMm + "mmです。");
+  }
   function productFor(job, options) {
     job = job || {};
     options = options || {};
@@ -120,8 +135,7 @@ var FinishedStock = (function () {
     if (hasShape && (!expected.test(spec) || curveKinds > 1)) fail("製品番号と型が一致しません。");
     var angles = spec.match(/(\d+)\s*°/g) || [];
     if (entry.code === "35002" && angles.some(function (angle) { return angle.replace(/\s|°/g, "") !== "35"; })) fail("製品番号と角度が一致しません。");
-    var width = text(job.bladeWidth).normalize("NFKC");
-    if (width && entry.bladeWidth && width.indexOf(entry.bladeWidth) < 0) fail("製品番号と刃幅表示が一致しません。");
+    validateCatalogWidth(entry, job, options.recordedCompletion);
     return entry;
   }
   function planned(job) {
@@ -318,6 +332,26 @@ var FinishedStock = (function () {
     var orderProduction = Math.max(0, Number(job.quantity || 0) - planned(job));
     if (order.hasSchedule && Number(order.remainingQuantity) > orderProduction) throw new Error("注文数量を満たす製造分が不足しています。製造計画または出荷予定を確認してください。");
   }
+  // The operator may enter different actual producers. Bind the reviewed
+  // assignment and remainder independently of those editable lot fields.
+  function receiptPlan(job, product, quantity, received) {
+    var assignees = Object.keys(job.stages || {}).reduce(function (out, key) {
+      out[key] = text(job.stages[key] && job.stages[key].assignee);
+      return out;
+    }, {});
+    var plan = {
+      jobId: text(job.id), productId: product.id, product: product.name,
+      customer: text(job.customer), serialNo: text(job.serialNo),
+      quantity: quantity - received, plannedQuantity: quantity, receivedQuantity: received,
+      totalQuantity: Number(job.quantity || 0), orderQuantity: Math.max(0, Number(job.quantity || 0) - quantity),
+      finishReady: FinishedStockOrders.finishReady(job), stageAssignees: assignees
+    };
+    plan.receiptKey = hashStable(plan);
+    plan.producers = Array.from(new Set(Object.keys(assignees).map(function (key) { return assignees[key]; }).filter(Boolean)));
+    plan.jobVersion = Number(job.version || 0);
+    plan.dueDate = text(job.dueDate);
+    return plan;
+  }
   function snapshot(options) {
     options = options || {};
     var jobs = options.jobs || [], state = normalizeEvents(options.events || []), products = catalog(jobs, options.events), plans = [];
@@ -338,8 +372,7 @@ var FinishedStock = (function () {
         planIssues[text(job.id)] = error.message;
         return;
       }
-      var producers = Object.keys(job.stages || {}).map(function (key) { return text(job.stages[key] && job.stages[key].assignee); }).filter(Boolean);
-      plans.push({ jobId: text(job.id), productId: product.id, product: product.name, customer: text(job.customer), serialNo: text(job.serialNo), dueDate: text(job.dueDate), quantity: quantity - received, plannedQuantity: quantity, receivedQuantity: received, totalQuantity: Number(job.quantity || 0), orderQuantity: Math.max(0, Number(job.quantity || 0) - quantity), finishReady: FinishedStockOrders.finishReady(job), jobVersion: Number(job.version || 0), producers: Array.from(new Set(producers)), stageAssignees: Object.keys(job.stages || {}).reduce(function (out, key) { out[key] = text(job.stages[key] && job.stages[key].assignee); return out; }, {}) });
+      plans.push(receiptPlan(job, product, quantity, received));
     });
     var productRows = products.map(function (product) {
       var productLots = state.lots.filter(function (lot) { return lot.productId === product.id; });
@@ -393,7 +426,10 @@ var FinishedStock = (function () {
       var issue = productNumberIssue(code, product);
       if (issue) fail(issue);
       var entry = catalogEntry(code, product);
-      if (entry) validateCatalogDirection(entry, productSpec(job, product));
+      if (entry) {
+        validateCatalogDirection(entry, productSpec(job, product));
+        validateCatalogWidth(entry, job);
+      }
     }
     if (quantity && !newProduct) fail("在庫製造計画には対応するTezoe製品番号と品名が必要です。");
     if (received > quantity) fail("在庫として受領済みの数量より在庫予定数量を少なくできません。");
@@ -431,7 +467,7 @@ var FinishedStock = (function () {
     var completionOnly = action === "schedule" && input.completionOnly === true;
     var extras = action === "note" ? ["productId", "expectedRevision"]
       : action === "opening" ? ["productId", "quantity", "date", "productionDate", "producers", "lotNo"]
-      : action === "receive" ? ["jobId", "jobVersion", "quantity", "date", "productionDate", "producers", "lotNo", "productId"]
+      : action === "receive" ? ["jobId", "jobVersion", "quantity", "date", "productionDate", "producers", "lotNo", "productId", "receiptKey"]
       : action === "ship" ? ["productId", "quantity", "date", "customer", "orderRef", "purpose", "lotId", "orderJobId", "jobVersion"]
       : completionOnly ? ["jobId", "jobVersion", "completionOnly", "completionDate"]
       : action === "schedule" ? ["jobId", "jobVersion", "orderQuantity", "stockQuantity", "shipmentMode", "shipDate", "completionDate"]
@@ -503,7 +539,7 @@ var FinishedStock = (function () {
       if (!job || job.archived) fail("在庫製造案件が見つかりません。");
       if (Number(job.version || 0) !== Number(input.jobVersion)) fail("案件が別の端末で更新されています。画面を更新してください。");
       var product = productFor(job), quantity = safeInteger(input.quantity, 1, MAX_QUANTITY, "数量");
-      if (!product || product.id !== text(input.productId || product.id)) fail("製品番号を確認してください。");
+      if (!product) fail("製品番号を確認してください。");
       if (!FinishedStockOrders.finishReady(job)) fail("最終仕上げ完了後、研磨から全数量が戻った案件だけ在庫へ受領できます。");
       if (job.shippingStatus === "shipped" && !FinishedStockOrders.isStockOnly(job)) {
         var receiptSchedules = state.events.filter(function(entry) { return entry.jobId === job.id && FinishedStockOrders.isShipmentSchedule(entry); });
@@ -519,6 +555,9 @@ var FinishedStock = (function () {
       var already = state.lots.filter(function (lot) { return lot.jobId === job.id; }).reduce(function (sum, lot) { return sum + lot.quantity; }, 0);
       var plan = planned(job);
       if (already + quantity > plan) fail("在庫受領数量が残りの在庫製造計画を超えています。");
+      if (product.id !== input.productId || input.receiptKey !== receiptPlan(job, product, plan, already).receiptKey) {
+        fail("入庫対象が一致しません。画面を更新し、製品・連番・製造担当・入庫可能残数を確認してください。");
+      }
       var producers = producersFrom(input.producers, true);
       event.productId = product.id; event.quantity = quantity; event.jobId = job.id; event.jobVersion = job.version;
       event.customer = text(job.customer); event.serialNo = text(job.serialNo); event.product = text(job.product); event.dueDate = text(job.dueDate);

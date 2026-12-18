@@ -112,7 +112,7 @@ function harness(initialStorage = null) {
     },
   });
   const exported = [
-    "clampLedgerScale", "fitLedgerScale", "readStoredLedgerDisplay", "applyLedgerScale",
+    "clampLedgerScale", "fitLedgerScale", "fitVisibleJobs", "readStoredLedgerDisplay", "applyLedgerScale",
     "ledgerAnchor", "handleLedgerWheel", "handleLedgerTouchStart", "handleLedgerTouchMove",
     "handleLedgerTouchEnd", "updateLedgerOverflow", "bindLedgerDisplay", "renderLedgerTable", "state",
     "flushLedgerScale", "commitLedgerScaleInput", "selectLedgerPreset", "selectLedgerProgressView", "orderTableHeader", "orderTableRows", "renderActiveView", "renderAll",
@@ -175,6 +175,17 @@ test("fit scale keeps at least 33 rows visible when the requested layout fits wi
   assert.ok(visibleRows >= 33, `expected 33 visible rows at ${scale}%, got ${visibleRows}`);
   assert.equal(ui.fitLedgerScale(40, rowHeight, headerHeight), 40);
   assert.equal(ui.fitLedgerScale(5000, rowHeight, headerHeight), 160);
+});
+
+test("a short ledger uses spare height without losing the requested density on longer lists", () => {
+  const { ui } = harness();
+  for (const rows of [33, 23]) {
+    const preset = ui.fitLedgerScale(560, 24, 130, rows);
+    assert.equal(ui.fitVisibleJobs(560, 24, 130, 1, rows), rows === 33 ? 100 : 125);
+    assert.equal(ui.fitVisibleJobs(560, 24, 130, 20, rows), ui.fitLedgerScale(560, 24, 130, 20));
+    assert.equal(ui.fitVisibleJobs(560, 24, 130, rows, rows), preset);
+    assert.equal(ui.fitVisibleJobs(560, 24, 130, 100, rows), preset);
+  }
 });
 
 test("saved display preferences retain 23-product focus mode and migrate the previous format", () => {

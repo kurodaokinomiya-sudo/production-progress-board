@@ -141,9 +141,13 @@
 
     function rememberFailedDraft() {
       if (!draft || !attempt?.failed || !permitted()) return;
-      const values = Object.fromEntries(["materialId", "date", "quantity", "expectedDate", "note"].map((name) => [name, String(field(name)?.value || "")]));
+      const values = attempt.unconfirmed ? attempt.values : formValues();
       const materialId = ["order", "adjust"].includes(draft.action) ? values.materialId : draft.materialId;
       failedDrafts.set(`${draft.action}:${draftTarget({ ...draft, materialId })}`, { draft: { ...draft, materialId }, values, attempt, order: orderFor(draft.orderId), message: query("#material-form-status")?.textContent || "" });
+    }
+
+    function formValues() {
+      return Object.fromEntries(["materialId", "date", "quantity", "expectedDate", "note"].map((name) => [name, String(field(name)?.value || "")]));
     }
 
     function close() {
@@ -167,10 +171,10 @@
         const label = refresh.querySelector?.("span");
         if (label) label.textContent = refreshing ? "更新中…" : "更新";
       }
-      Array.from(form.elements || []).forEach((input) => { input.disabled = pending || !editable || (isExclusion(draft?.action) && ["materialId", "date", "quantity", "expectedDate", "note"].includes(input.name)); });
+      Array.from(form.elements || []).forEach((input) => { input.disabled = pending || !editable || ((attempt?.unconfirmed || isExclusion(draft?.action)) && ["materialId", "date", "quantity", "expectedDate", "note"].includes(input.name)); });
       dialog.querySelectorAll?.('[data-material-action="close"]').forEach((button) => { button.disabled = pending; });
       form.setAttribute?.("aria-busy", String(pending));
-      const retrying = attempt?.failed && (draft?.action !== "cancel" || !attempt.conflict);
+      const retrying = attempt?.failed && !attempt.conflict;
       text("#material-submit", pending ? "反映中…" : retrying ? "同じ内容で再試行" : OPERATIONS[draft?.action]?.submit || "保存");
     }
 
@@ -302,7 +306,13 @@
         const { key: status, label: statusLabel } = purchaseStatus(order);
         const receiptDetails = purchaseReceipts(order, receiptsByOrder.get(String(order.id)) || []);
         const excess = received - number(order.quantity);
-        const actions = canceled > 0 ? "—" : `<div class="material-actions">${actionButton("receive", remaining > 0 ? "入庫を記録" : "追加で入庫", attributes)}${actionButton("editOrder", "発注を編集", attributes)}${remaining > 0 ? actionButton("cancel", "残数を取消", attributes) : ""}</div>`;
+        const buttons = ["receive", "editOrder", "cancel"].map(action => {
+          if (failedDrafts.get(`${action}:${order.id}`)?.attempt?.unconfirmed) return actionButton(action, `未確認の${ACTIONS[action]}を開く`, attributes);
+          if (canceled > 0 || (action === "cancel" && remaining <= 0)) return "";
+          const labels = { receive: remaining > 0 ? "入庫を記録" : "追加で入庫", editOrder: "発注を編集", cancel: "残数を取消" };
+          return actionButton(action, labels[action], attributes);
+        }).join("");
+        const actions = buttons ? `<div class="material-actions">${buttons}</div>` : "—";
         return `<tr data-material-order-status="${status}"><th scope="row">${escape(materialName(materialFor(order.materialId)))}${order.note ? `<small>${escape(order.note)}</small>` : ""}</th><td>${escape(dateLabel(order.orderDate))}</td><td class="material-number">${quantity(order.quantity)}</td><td class="material-number">${quantity(received)}</td><td class="material-number"><strong>${quantity(remaining)}</strong></td><td class="${overdue ? "material-overdue" : ""}">${escape(dateLabel(order.expectedDate))}${overdue ? "<small>予定日を過ぎています</small>" : ""}</td><td class="material-order-receipts">${receiptDetails}</td><td><span class="material-order-status" data-material-order-status="${status}">${statusLabel}</span>${canceled > 0 ? `<small>取消 ${quantity(canceled)} セット</small>` : ""}${excess > 0 ? `<small>発注超過 ${quantity(excess)} セット</small>` : ""}</td><td>${actions}</td></tr>`;
       }).join("") || emptyRow(9, "発注はまだありません。材料を選んで発注を記録してください。"));
       const unresolved = snapshot.unresolved;
@@ -391,7 +401,7 @@
         return;
       }
       const material = materialFor(field("materialId")?.value || draft.materialId);
-      const order = draft.cancelOrder || orderFor(draft.orderId);
+      const order = draft.reviewedOrder || orderFor(draft.orderId);
       const balance = material ? `現在庫 ${quantity(material.stockQuantity)} セット` : "";
       const orderSummary = order ? `発注日 ${dateLabel(order.orderDate)} / 発注 ${quantity(order.quantity)} / 入庫済 ${quantity(order.receivedQuantity)} / 発注残 ${quantity(order.remainingQuantity)} セット` : balance;
       text("#material-dialog-summary", [materialName(material), orderSummary, draft.action === "cancel" ? "未入庫の残数をすべて取り消します。入庫済みの在庫は変わりません。" : ""].filter(Boolean).join(" · "));
@@ -439,15 +449,16 @@
       const selected = materialFor(order?.materialId || button?.dataset.materialId || recovered?.draft.materialId) || snapshot.materials[0];
       if (!selected || (isOrderAction(action) && !orderAllows(action, order) && !recovered)) return;
       const editing = action === "editOrder";
-      const reconfirmCancellation = action === "cancel" && recovered?.attempt?.conflict;
-      if (reconfirmCancellation && !orderAllows(action, order)) return;
+      const reviewOrder = action === "cancel" || action === "receive";
+      const reconfirm = reviewOrder && recovered?.attempt?.conflict;
+      if (reconfirm && !orderAllows(action, order)) return;
       form.reset?.();
       draft = {
         action, materialId: selected.id, orderId: order?.id || "",
         ...(editing ? { expectedRevision: recovered?.draft.expectedRevision ?? String(order.revision || ""), orderDate: order.orderDate } : {}),
-        ...(action === "cancel" ? { cancelOrder: (!reconfirmCancellation && recovered?.draft.cancelOrder) || { ...order } } : {}),
+        ...(reviewOrder ? { reviewedOrder: (!reconfirm && recovered?.draft.reviewedOrder) || { ...order } } : {}),
       };
-      attempt = reconfirmCancellation ? null : recovered?.attempt || null;
+      attempt = reconfirm ? null : recovered?.attempt || null;
       const operation = OPERATIONS[action];
       text("#material-dialog-title", operation.title);
       text("#material-date-label", editing ? "" : `${operation.date}（必須）`);
@@ -475,7 +486,7 @@
       field("note").required = ["adjust", "cancel"].includes(action);
       field("note").value = "";
       if (recovered) Object.entries(recovered.values).forEach(([name, value]) => { if (field(name)) field(name).value = value; });
-      setStatus("#material-form-status", reconfirmCancellation ? "最新の発注残を確認してから取り消してください。" : recovered?.message || "", recovered && !reconfirmCancellation ? "error" : "");
+      setStatus("#material-form-status", reconfirm ? "最新の発注残を確認してから記録してください。" : recovered?.message || "", recovered && !reconfirm ? "error" : "");
       updateDialogSummary();
       renderControls();
       showDialog();
@@ -499,22 +510,19 @@
       if (action !== "editOrder" && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`${OPERATIONS[action].date}を入力してください。`);
       if (["adjust", "cancel"].includes(action) && !note) throw new Error("理由を入力してください。");
       if (action !== "cancel" && (!amountText || !Number.isSafeInteger(amount) || (action === "adjust" ? amount === 0 : amount <= 0))) throw new Error(action === "adjust" ? "増減数量を0以外の整数で入力してください。" : "数量を1以上の整数で入力してください。");
-      if (action === "cancel") {
+      if (action === "cancel" || action === "receive") {
         if (attempt?.conflict) throw new Error(query("#material-form-status")?.textContent || "最新の発注内容を確認してください。");
-        const { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity } = draft.cancelOrder;
+        const { revision, quantity, receivedQuantity, remainingQuantity, canceledQuantity } = draft.reviewedOrder;
         return {
           orderId: draft.orderId, date, note,
+          ...(action === "receive" ? { quantity: amount } : {}),
           expectedOrder: { revision: String(revision || ""), quantity: number(quantity), receivedQuantity: number(receivedQuantity), remainingQuantity: number(remainingQuantity), canceledQuantity: number(canceledQuantity) },
         };
       }
-      if (isOrderAction(action)) {
-        const payload = action === "editOrder"
-          ? { orderId: draft.orderId, quantity: amount, expectedDate: readExpectedDate(draft.orderDate), expectedRevision: draft.expectedRevision }
-          : { orderId: draft.orderId, date, quantity: amount, note };
-        const retrying = attempt?.failed && attempt.signature === `${action}:${JSON.stringify(payload)}`;
+      if (action === "editOrder") {
         const order = orderFor(draft.orderId);
-        if (!retrying && !orderAllows(action, order)) throw new Error("対象の発注を確認できません。在庫を更新して開き直してください。");
-        return payload;
+        if (!orderAllows(action, order)) throw new Error("対象の発注を確認できません。在庫を更新して開き直してください。");
+        return { orderId: draft.orderId, quantity: amount, expectedDate: readExpectedDate(draft.orderDate), expectedRevision: draft.expectedRevision };
       }
       const materialId = String(field("materialId")?.value || "");
       if (!materialFor(materialId)) throw new Error("材料を選んでください。");
@@ -525,7 +533,7 @@
     function attemptFor(action, payload, previous) {
       const signature = `${action}:${JSON.stringify(payload)}`;
       if (previous?.signature === signature) return previous;
-      return { signature, requestId: `material-${root.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`, failed: false };
+      return { signature, payload, requestId: `material-${root.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}`, failed: false };
     }
 
     async function saveMutation(action, payload, request, { status, onSaved, onFailed }) {
@@ -555,13 +563,13 @@
         }
       } catch (error) {
         request.failed = true;
-        request.conflict = /別の端末で/.test(error?.message || "");
+        request.conflict = isOrderAction(action) && /別の端末で発注/.test(error?.message || "");
+        const rejected = request.conflict || error?.code === "MATERIAL_INVALID" || /MATERIAL_INVALID:/.test(error?.message || "");
+        request.unconfirmed = !rejected && action !== "stockNote" && !isExclusion(action);
         if (permitted()) {
-          const unknown = error?.name === "TypeError" || /network|fetch|通信|接続|timeout|タイムアウト|応答/i.test(`${error?.code || ""} ${error?.message || ""}`);
-          const cancellationConflict = action === "cancel" && request.conflict;
-          if (cancellationConflict) refreshQueued = true;
-          const message = cancellationConflict ? error.message
-            : unknown ? `通信結果を確認できません。反映済みの可能性があります。入力を変えずに再試行すると、同じ操作として確認します。${error?.message ? ` ${error.message}` : ""}`
+          if (request.conflict) refreshQueued = true;
+          const message = request.conflict ? error.message
+            : !rejected ? `保存結果を確認できません。反映済みの可能性があります。入力を変えずに再試行すると、未記録の場合だけ同じ内容で記録します。${error?.message ? ` ${error.message}` : ""}`
             : `保存できませんでした。入力を確認して再試行してください。${error?.message ? ` ${error.message}` : ""}`;
           setStatus(status, message, "error");
           onFailed?.();
@@ -580,10 +588,16 @@
       event?.preventDefault?.();
       if (pending || !permitted() || !draft) return;
       let payload;
-      try { payload = readPayload(); }
+      try { payload = attempt?.unconfirmed ? attempt.payload : readPayload(); }
       catch (error) { setStatus("#material-form-status", error.message, "error"); return; }
       const action = draft.action;
+      const previous = failedDrafts.get(`${action}:${draftTarget(payload)}`);
+      if (previous?.attempt.unconfirmed && previous.attempt !== attempt) {
+        setStatus("#material-form-status", "この材料には結果未確認の同じ操作があります。閉じて対象の材料から前回の入力を開き、再試行してください。", "error");
+        return;
+      }
       attempt = attemptFor(action, payload, attempt);
+      if (!attempt.unconfirmed) attempt.values = formValues();
       const succeeded = await saveMutation(action, payload, attempt, {
         status: "#material-form-status",
         onSaved() {
@@ -640,7 +654,7 @@
       dialog.addEventListener?.("cancel", (event) => { event.preventDefault?.(); close(); });
       form.addEventListener?.("submit", submit);
       form.addEventListener?.("input", () => {
-        if (attempt?.failed) {
+        if (attempt?.failed && !attempt.unconfirmed) {
           try { if (`${draft.action}:${JSON.stringify(readPayload())}` !== attempt.signature) text("#material-submit", OPERATIONS[draft.action].submit); }
           catch { text("#material-submit", OPERATIONS[draft.action].submit); }
         }

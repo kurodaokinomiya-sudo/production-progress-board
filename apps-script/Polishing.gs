@@ -3,6 +3,7 @@ var POLISHING_HEADERS = Object.freeze([
 ]);
 var POLISHING_LEGACY_HEADERS_ = Object.freeze(["案件ID", "得意先", "品名", "製造番号", "納期", "総数量", "持出し数量", "戻り数量", "研磨屋の数量", "最終仕上げ状態", "最終送付日", "最終返却日"]);
 var POLISHING_MIRROR_REPAIR_PROPERTY = "POLISHING_MIRROR_REPAIR_REQUIRED";
+var POLISHING_AUDIT_PENDING_PROPERTY = "POLISHING_AUDIT_PENDING";
 var POLISHING_MIRROR_DATE_REVISION_PROPERTY = "POLISHING_MIRROR_DATE_REVISION";
 var POLISHING_MIRROR_DATE_REVISION = "2";
 
@@ -87,6 +88,14 @@ function polishingMirrorNeedsJobUpdate_(before, after) {
   return signature(before) !== signature(after);
 }
 
+// Commit the repair flag before the job row. Even if setValues or flush
+// succeeds remotely and then throws, the next reader rebuilds from the jobs.
+function preparePolishingMirrorUpdate_(before, after, normalizedLegacyFinish) {
+  if (!normalizedLegacyFinish && !polishingMirrorNeedsJobUpdate_(before, after)) return false;
+  PropertiesService.getScriptProperties().setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true");
+  return true;
+}
+
 function syncPolishingMirror_(lockedJobs, lockedSettings) {
   var spreadsheet = getSpreadsheet_();
   var sheet = ensurePolishingSheet_(spreadsheet);
@@ -142,14 +151,19 @@ function repairPolishingMirrorIfNeeded_(alreadyLocked) {
     return properties.getProperty(POLISHING_MIRROR_REPAIR_PROPERTY) === "true" ||
       properties.getProperty(POLISHING_MIRROR_DATE_REVISION_PROPERTY) !== POLISHING_MIRROR_DATE_REVISION;
   }
-  if (!needsRepair()) return;
+  if (!needsRepair() && !properties.getProperty(POLISHING_AUDIT_PENDING_PROPERTY)) return;
   function repair() {
     // A viewer may repair this derived mirror; a revoked user may not.
     requireAppAccess_();
-    if (needsRepair()) {
-      syncPolishingMirror_();
-      SpreadsheetApp.flush();
-      markPolishingMirrorCurrent_(properties);
+    try {
+      if (needsRepair()) {
+        syncPolishingMirror_();
+        SpreadsheetApp.flush();
+        markPolishingMirrorCurrent_(properties);
+      }
+    } finally {
+      // Mirror availability must not determine whether a movement is audited.
+      repairPolishingAuditLocked_(properties);
     }
   }
   try {
@@ -158,6 +172,45 @@ function repairPolishingMirrorIfNeeded_(alreadyLocked) {
   } catch (error) {
     properties.setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true");
   }
+}
+
+function logPolishingMovements_(action, updates, logged, actor) {
+  var missing = updates.filter(function(update) { return !logged.has(update.job.id); });
+  if (!missing.length) return;
+  try {
+    missing.forEach(function(update) {
+      var event = update.event;
+      var detail = { requestId: event.requestId, quantity: event.quantity, version: event.resultVersion || update.previousVersion + 1 };
+      if (event.requestedDate) detail.date = event.requestedDate;
+      if (event.returnRequestId) detail.returnRequestId = event.returnRequestId;
+      if (actor === undefined) appendLog_(action, "job", update.job.id, detail);
+      else appendLog_(action, "job", update.job.id, detail, actor);
+    });
+  } finally {
+    SpreadsheetApp.flush();
+  }
+}
+
+// There is one outstanding batch at most under the script lock. The marker
+// holds only the original identity. Quantities and versions come exclusively
+// from persisted history, so an interrupted batch cannot log unsaved rows.
+function repairPolishingAuditLocked_(properties, rows) {
+  var raw = properties.getProperty(POLISHING_AUDIT_PENDING_PROPERTY);
+  if (!raw) return;
+  var pending = JSON.parse(raw), updates = [];
+  (rows || readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS)).forEach(function(row) {
+    var event = normalizePolishing_(row.polishingJson).history.find(function(entry) {
+      return entry.requestId === pending.requestId && entry.action === pending.action &&
+        (entry.recordedAt || entry.at) === pending.recordedAt;
+    });
+    if (event) updates.push({ job: { id: String(row.id) }, event: event });
+  });
+  if (updates.length) {
+    ensureSheet_(getSpreadsheet_(), APP.SHEETS.LOG, APP.LOG_HEADERS);
+    var action = "job.polishing." + pending.action;
+    logPolishingMovements_(action, updates, loggedRequestEntityIds_(action, "job", pending.requestId), pending.actor);
+  }
+  properties.deleteProperty(POLISHING_AUDIT_PENDING_PROPERTY);
 }
 
 function polishingDateKey_(value) {
@@ -204,9 +257,13 @@ function savePolishingMovement(input) {
   });
   ensureSystem_();
   return withDocumentLock_(function() {
-    requireEditorAccess_();
+    var access = requireEditorAccess_();
     var sheet = getSpreadsheet_().getSheetByName(APP.SHEETS.JOBS);
     var rows = readRows_(APP.SHEETS.JOBS, APP.JOB_HEADERS, true);
+    var properties = PropertiesService.getScriptProperties();
+    // A previous writer can fail between ensureSystem_ and lock acquisition.
+    // Repair it even if this request subsequently fails version validation.
+    repairPolishingAuditLocked_(properties, rows);
     var rowsById = new Map(rows.map(function(row) { return [String(row.id), row]; }));
     var now = new Date().toISOString();
     var columns = {};
@@ -271,9 +328,11 @@ function savePolishingMovement(input) {
     });
     // Every item is fully checked before the first canonical write.
     var changedRows = updates.filter(function(update) { return !!update.rawRow; });
-    var properties = PropertiesService.getScriptProperties();
     if (changedRows.length) {
       properties.setProperty(POLISHING_MIRROR_REPAIR_PROPERTY, "true");
+      properties.setProperty(POLISHING_AUDIT_PENDING_PROPERTY, JSON.stringify({
+        actor: access.email || "", requestId: input.requestId, action: input.action, recordedAt: now
+      }));
       try {
         changedRows.forEach(function(update) {
           sheet.getRange(update.rowNumber, 1, 1, APP.JOB_HEADERS.length).setValues(sheetValues_([update.rawRow]));
@@ -289,20 +348,8 @@ function savePolishingMovement(input) {
       })), settings) : "";
     var action = "job.polishing." + input.action;
     var logged = changedRows.length < updates.length ? loggedRequestEntityIds_(action, "job", input.requestId) : new Set();
-    var missingLogs = updates.filter(function(update) { return !logged.has(update.job.id); });
-    if (missingLogs.length) {
-      try {
-        missingLogs.forEach(function(update) {
-          var event = update.event;
-          var detail = { requestId: event.requestId, quantity: event.quantity, version: event.resultVersion || update.previousVersion + 1 };
-          if (event.requestedDate) detail.date = event.requestedDate;
-          if (event.returnRequestId) detail.returnRequestId = event.returnRequestId;
-          appendLog_(action, "job", update.job.id, detail);
-        });
-      } finally {
-        SpreadsheetApp.flush();
-      }
-    }
+    logPolishingMovements_(action, updates, logged, access.email);
+    if (changedRows.length) properties.deleteProperty(POLISHING_AUDIT_PENDING_PROPERTY);
     var responseJobs = updates.map(function(update) { return update.job; });
     if (typeof decorateProductJobs_ === "function") responseJobs = decorateProductJobs_(responseJobs, settings);
     var response = { jobs: responseJobs };

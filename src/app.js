@@ -149,6 +149,10 @@ function canUseColorTailStock(access = state.access) {
   return !state.accessRevoked && Boolean(access?.email);
 }
 
+function canRecordColorTailStock(access = state.access) {
+  return canUseColorTailStock(access) && canWork(access);
+}
+
 function canAccessView(view, access = state.access) {
   if (view === "colorTailStock") return canUseColorTailStock(access);
   if (view === "castingStock") return canWork(access);
@@ -531,7 +535,7 @@ class MockApi {
 
   async saveColorTailInventoryChange(request) {
     const commit = () => {
-      if (!canUseColorTailStock()) throw new Error("利用権限が必要です。");
+      if (!canRecordColorTailStock()) throw new Error("在庫の記録には作業員以上の権限が必要です。");
       const data = this.read();
       const saved = data.colorTailInventory;
       const { event, snapshot } = ColorTailStock.apply(saved?.opening ?? null, saved?.events ?? [], request, {
@@ -801,14 +805,25 @@ class MockApi {
     if (previous?.archived) throw new Error("削除済みの案件は更新できません。");
     if (previous && Number(previous.version || 0) !== Number(payload.version || 0)) throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
     payload.stockPlannedQuantity = validateFinishedStockPlan(payload, previous, data.finishedStockEvents || []);
-    if (!previous && globalThis.IntakeDuplicates) {
-      const duplicate = IntakeDuplicates.inspectManual(payload, data.jobs);
+    let acceptedDuplicate;
+    if (previous) {
+      payload.externalOrderNo ??= previous.externalOrderNo;
+      payload.externalLineNo ??= previous.externalLineNo;
+    }
+    if (!processOnly && globalThis.IntakeDuplicates && IntakeDuplicates.identityChanged(payload, previous)) {
+      const duplicate = IntakeDuplicates.inspectManual(payload, data.jobs, previous);
       if (duplicate.matches.length && !IntakeDuplicates.decisionAccepted(duplicate, payload.duplicateDecision)) return { code: "JOB_DUPLICATE", ...duplicate };
+      if (duplicate.matches.length) acceptedDuplicate = { ...payload.duplicateDecision, matches: duplicate.matches };
     }
     if (previous && globalThis.FinishedStock?.needsJobValidation(payload, previous) && previous.shippingStatus !== "shipped" && payload.shippingStatus === "shipped") {
       FinishedStock.validateShipmentCompletion(payload, previous, data.jobs, data.finishedStockEvents || []);
     }
     const polishing = previous?.polishing || { sentQuantity: 0, returnedQuantity: 0, history: [] };
+    if (previous && previous.shippingStatus !== "shipped" && payload.stages?.finish?.status === "done" &&
+        Number(previous.quantity) !== Number(payload.quantity) && !polishingFinishReady(previous) && polishingFinishReady({ ...payload, polishing })) {
+      if (previous.stages?.finish?.status !== "done") throw new Error("数量訂正後に最終仕上げの完了を記録してください。");
+      payload.stages = { ...payload.stages, finish: { ...payload.stages.finish, status: "working" } };
+    }
     const nextForPolishing = { ...payload, polishing };
     const fulfillment = previous && !previous.archived && payload.shippingStatus === "shipped"
       ? globalThis.FinishedStock?.fulfillment(nextForPolishing, data.finishedStockEvents || []) : null;
@@ -882,6 +897,8 @@ class MockApi {
     });
     if (index >= 0) data.jobs[index] = saved;
     else data.jobs.unshift(saved);
+    if (acceptedDuplicate) (data.logs ??= []).push({ action: previous ? "job.update" : "job.create", entityId: saved.id,
+      timestamp: now, detail: { duplicateDecision: acceptedDuplicate, requestId: payload.requestId } });
     this.write(data);
     return labelMetadata ? {...saved,productMaster:labelMetadata.jobs[0].productMaster,...(labelMetadata.productLabelRules !== undefined ? {productLabelRules:labelMetadata.productLabelRules,relatedLabelJobs} : {})} : saved;
   }
@@ -1041,6 +1058,14 @@ class MockApi {
         throw new Error("別の端末で先に更新されています。画面を更新して内容を確認してください。");
       }
       if (archived && polishingCounts(job).outstanding > 0) throw new Error("研磨に出した分が未返却のため削除できません。");
+      if (job.archived && !archived && globalThis.IntakeDuplicates) {
+        const duplicate = IntakeDuplicates.inspectManual(job, data.jobs.filter(entry => !entry.archived), job);
+        if (duplicate.matches.length) {
+          if (!IntakeDuplicates.decisionAccepted(duplicate, payload.duplicateDecision)) return { code: "JOB_DUPLICATE", ...duplicate };
+          (data.logs ??= []).push({ action: "job.restore", entityId: job.id, timestamp: new Date().toISOString(),
+            detail: { requestId: payload.requestId, duplicateDecision: { ...payload.duplicateDecision, matches: duplicate.matches } } });
+        }
+      }
       receipts.archive = payload.requestId ? { requestId: payload.requestId, version: Number(payload.version), archived } : null;
       const saved = { ...job, archived, updatedAt: new Date().toISOString(), version: Number(job.version || 0) + 1,
         _processSaveJsonRaw: JSON.stringify(receipts) };
@@ -1436,7 +1461,7 @@ function renderCastingStockWorkspace() {
 function renderColorTailStockWorkspace() {
   if (!canUseColorTailStock() || !globalThis.ColorTailStockUI) return;
   colorTailStockUi ??= ColorTailStockUI.create({
-    api, today: todayIso, canUse: canUseColorTailStock,
+    api, today: todayIso, canUse: canUseColorTailStock, canRecord: canRecordColorTailStock,
     canStart: () => canUseColorTailStock() && isOwnerUser(), openDialog, closeDialog,
   });
   colorTailStockUi.render();
@@ -1629,9 +1654,9 @@ function inferSpecsFromProductName(product, existing = {}) {
 
   if (!inferred.specShape) {
     const compact = name.replace(/\s+/g, "");
-    const compound = compact.match(/((?:強|弱)[弯湾彎])[・/、,\-]*(上向(?:き)?|下向(?:き)?)/);
+    const compound = compact.match(/([強弱][弯湾彎曲]|直)[()<>{}\[\]【】「」〈〉〔〕『』《》〖〗〘〙〚〛・/、,。:-]*([上下])/);
     const jawMatch = compact.match(/[<〈]([^<>〈〉]{1,20}爪)[>〉]/);
-    if (compound) inferred.specShape = `${compound[1].replace(/[湾彎]/g, "弯")}・${compound[2].replace(/き$/, "")}`;
+    if (compound) inferred.specShape = compound[1] === "直" ? `直${compound[2]}向` : `${compound[1].replace(/[湾彎曲]/g, "弯")}・${compound[2]}向`;
     else if (jawMatch) inferred.specShape = jawMatch[1];
     else if (/上向(?:き)?左(?:カーブ|曲)/.test(compact)) inferred.specShape = "上曲左";
     else if (/上向(?:き)?右(?:カーブ|曲)/.test(compact)) inferred.specShape = "上曲右";
@@ -1701,6 +1726,14 @@ function clampLedgerScale(scale) {
 
 function fitLedgerScale(height, rowHeight, headerHeight, rows = 33) {
   return clampLedgerScale(Math.floor((height - 20) / (headerHeight + rowHeight * rows) * 100));
+}
+
+// When a search leaves only a few jobs, don't reserve the height of nonexistent rows.
+function fitVisibleJobs(height, rowHeight, headerHeight, visible, rows) {
+  const preset = fitLedgerScale(height, rowHeight, headerHeight, rows);
+  if (!visible || visible >= rows) return preset;
+  const readable = rows === 23 ? 125 : 100;
+  return Math.max(preset, Math.min(readable, fitLedgerScale(height, rowHeight, headerHeight, visible)));
 }
 
 function stageForJob(stage, jobOrCategory) {
@@ -1810,23 +1843,51 @@ function commitLedgerScaleInput(input) {
   input.value = String(state.ledgerDisplay.scale);
 }
 
-function selectLedgerPreset(rows) {
+function ledgerScrollSurface() {
+  return qs(state.activeView === "completed" ? ".finished-list-view.is-active .finished-list-scroll" : ".ledger-view.is-active .ledger-viewport");
+}
+
+// Preserve the job in the middle of the viewport, even when a preset rebuilds the table.
+function middleLedgerJob() {
+  const surface = ledgerScrollSurface();
+  if (!surface?.clientHeight || !surface.scrollTop) return null;
+  const y = surface.getBoundingClientRect().top + surface.clientHeight / 2;
+  const rows = qsa("tbody > tr[data-order-id]", surface);
+  let start = 0;
+  let end = rows.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    if (rows[middle].getBoundingClientRect().bottom < y) start = middle + 1;
+    else end = middle;
+  }
+  return rows[start]?.dataset.orderId;
+}
+
+function switchLedgerLayout(options, scale, mode) {
   flushLedgerScale();
-  const products = rows === 23 ? 23 : 33;
-  state.ledgerDisplay = { ...state.ledgerDisplay, rows: products, compact: products === 23, progressOnly: false };
-  applyLedgerScale(state.ledgerDisplay.scale, { mode: "fit", persist: false });
+  const jobId = middleLedgerJob();
+  state.ledgerDisplay = { ...state.ledgerDisplay, ...options };
+  applyLedgerScale(scale ?? state.ledgerDisplay.scale, { mode, persist: false });
   renderActiveView();
   layoutLedger();
+  if (jobId) {
+    const surface = ledgerScrollSurface();
+    const row = surface && qsa("tbody > tr[data-order-id]", surface).find(item => item.dataset.orderId === jobId);
+    if (row) {
+      const box = row.getBoundingClientRect();
+      surface.scrollTop += box.top + box.height / 2 - surface.getBoundingClientRect().top - surface.clientHeight / 2;
+    }
+  }
   persistLedgerDisplay();
 }
 
+function selectLedgerPreset(rows) {
+  const products = rows === 23 ? 23 : 33;
+  switchLedgerLayout({ rows: products, compact: products === 23, progressOnly: false }, null, "fit");
+}
+
 function selectLedgerProgressView() {
-  flushLedgerScale();
-  state.ledgerDisplay = { ...state.ledgerDisplay, compact: false, progressOnly: true };
-  applyLedgerScale(160, { persist: false });
-  renderActiveView();
-  layoutLedger();
-  persistLedgerDisplay();
+  switchLedgerLayout({ compact: false, progressOnly: true }, 160, "manual");
 }
 
 function layoutLedger() {
@@ -1850,7 +1911,7 @@ function layoutLedger() {
     const rowHeight = boxes.length ? totalRowsHeight / boxes.length : 26;
     const content = qs(".ledger-content", viewport);
     const headerHeight = boxes.length && content ? Math.max(0, (boxes.at(-1).bottom - content.getBoundingClientRect().top) / factor - totalRowsHeight) : 28;
-    if (rowHeight > 0) applyLedgerScale(fitLedgerScale(height, rowHeight, headerHeight, state.ledgerDisplay.rows), { mode: "fit", persist: false });
+    if (rowHeight > 0) applyLedgerScale(fitVisibleJobs(height, rowHeight, headerHeight, boxes.length, state.ledgerDisplay.rows), { mode: "fit", persist: false });
   }
   updateLedgerOverflow(viewport);
 }
@@ -2944,6 +3005,9 @@ async function syncSnapshot({ quiet, historyOnly, refreshFinishedStock = true })
       }
     }
     const roleRank = { viewer: 0, worker: 1, editor: 2, admin: 3, owner: 4 };
+    if (canRecordColorTailStock(previousAccess) !== canRecordColorTailStock() || isOwnerUser(previousAccess) !== isOwnerUser()) {
+      colorTailStockUi?.clear();
+    }
     if ((roleRank[accessRole(state.access)] ?? 0) < (roleRank[accessRole(previousAccess)] ?? 0)) closeMutationDialogs();
     if (isOwnerUser(previousAccess) && !isOwnerUser(state.access) && qs("#import-dialog")?.open) closeDialog(qs("#import-dialog"));
     if (!isAdminUser()) {
@@ -4307,7 +4371,7 @@ function orderTableRows(jobs, options = {}) {
       ${ledger ? `${product}${serial}${shippedDate}` : shippedDate}
       <td class="cell-customer" title="${escapeHtml(job.customer || "—")}">${escapeHtml(job.customer || "—")}</td>
       ${ledger ? "" : product}
-      <td class="cell-due" data-tone="${completed ? "default" : due.tone}" title="${escapeHtml(job.dueDate || "納期未設定")}">${escapeHtml(job.dueDate ? formatDate(job.dueDate) : "—")}</td>
+      <td class="cell-due" data-tone="${completed ? "default" : due.tone}" title="${escapeHtml(job.dueDate || "納期未設定")}">${escapeHtml(job.dueDate ? formatDate(job.dueDate) : "—")}${ledger && !completed && due.tone === "danger" ? `<small class="due-flag" title="${due.label}">${due.late ? "超過" : "本日"}</small>` : ""}</td>
       <td class="cell-quantity">${orderQuantity(job)}</td>
       <td class="cell-length" title="${escapeHtml(length)}">${escapeHtml(length)}</td>
       <td class="cell-shape" title="${escapeHtml(job.specShape || "—")}">${escapeHtml(job.specShape || "—")}</td>
@@ -4609,11 +4673,10 @@ function applyClientProductLabelRules() {
   });
 }
 
-function labelTextSizeClass(value) {
-  const length = [...String(value || "")].length;
-  if (length > 26) return "is-very-long";
-  if (length > 17) return "is-long";
-  return "";
+function labelCustomerLayout(widthEm) {
+  // Prefer one line for short names. Allow extra room for a line break between full-width glyphs.
+  const lines = widthEm <= 9 ? 1 : widthEm <= 22 ? 2 : Math.ceil(Math.sqrt(widthEm / 2.25));
+  return `--customer-lines: ${lines}; --customer-columns: ${Math.ceil(widthEm / lines) + (lines > 1 ? 1 : 0)}`;
 }
 
 function labelDueMonth(value) {
@@ -4637,7 +4700,7 @@ function productLabelMarkup(job) {
     ["納期", formatLabelDate(job.dueDate), "is-due"],
   ];
   return `<article class="product-label" data-label-month="${dueMonth}" aria-label="${escapeHtml(`${customer} ${title}の製品ラベル`)}">
-    <div class="label-primary-row"><strong class="label-customer ${labelTextSizeClass(customer)}">${escapeHtml(customer)}</strong><strong class="label-product-name" style="--label-text-width-em: ${titleLength}"><span>${zurepinMarkup(title)}</span></strong></div>
+    <div class="label-primary-row"><strong class="label-customer" style="${labelCustomerLayout(Array.from(customer).length)}"><span>${escapeHtml(customer)}</span></strong><strong class="label-product-name" style="--label-text-width-em: ${titleLength}"><span>${zurepinMarkup(title)}</span></strong></div>
     <div class="label-spec-grid">${specs.map(([name, value, tone = ""]) => `<div class="label-spec-cell ${tone}"><span class="label-spec-name">${name}</span><strong class="label-spec-value">${escapeHtml(value)}</strong></div>`).join("")}</div>
   </article>`;
 }
@@ -4669,18 +4732,27 @@ function renderLabelJobList() {
 }
 
 function fitLabelText() {
-  const selector = ".label-product-name, .label-spec-value";
+  const selector = ".label-customer, .label-product-name, .label-spec-value";
   const preview = qsa(selector, qs("#label-preview-list"));
   if (!preview.length) return;
   const print = qsa(selector, qs("#label-print-sheet"));
   const range = document.createRange();
+  const customers = preview.filter(text => text.classList.contains("label-customer"));
+  customers.forEach(text => { text.style.whiteSpace = "nowrap"; });
   // Measure the same typeface used in print. Container units adapt the result to each cell width.
   const widths = preview.map((text) => {
     range.selectNodeContents(text);
     return range.getBoundingClientRect().width / parseFloat(getComputedStyle(text).fontSize);
   });
+  customers.forEach(text => { text.style.whiteSpace = ""; });
   widths.forEach((width, index) => {
     if (!(width > 0 && Number.isFinite(width))) return;
+    if (preview[index].classList.contains("label-customer")) {
+      const layout = labelCustomerLayout(width);
+      preview[index].style.cssText = layout;
+      if (print[index]) print[index].style.cssText = layout;
+      return;
+    }
     const widthEm = String(width);
     preview[index].style.setProperty("--label-text-width-em", widthEm);
     print[index]?.style.setProperty("--label-text-width-em", widthEm);
@@ -5169,11 +5241,56 @@ async function saveStageAssigneeSettings(event) {
   }
 }
 
+function bindNavigationScroll() {
+  const nav = qs("#main-navigation");
+  function arrow(direction, label) {
+    const button = document.createElement("button");
+    button.className = "nav-scroll";
+    button.type = "button";
+    button.hidden = true;
+    button.setAttribute("aria-controls", nav.id);
+    button.setAttribute("aria-label", label);
+    button.innerHTML = icon("chevron");
+    button.addEventListener("click", () => nav.scrollBy({
+      left: direction * Math.max(100, nav.clientWidth * 0.8),
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+    }));
+    return button;
+  }
+  const back = arrow(-1, "前のタブを表示");
+  const next = arrow(1, "次のタブを表示");
+  function updateEnds() {
+    back.disabled = nav.scrollLeft <= 1;
+    next.disabled = nav.scrollLeft + nav.clientWidth >= nav.scrollWidth - 1;
+  }
+  function layout() {
+    const slot = nav.parentElement;
+    if (!slot.clientWidth) return;
+    const overflow = nav.scrollWidth > slot.clientWidth + 1;
+    back.hidden = next.hidden = !overflow;
+    updateEnds();
+  }
+  nav.before(back);
+  nav.after(next);
+  nav.addEventListener("scroll", updateEnds, { passive: true });
+  const observer = new ResizeObserver(layout);
+  observer.observe(nav);
+  qsa(".nav-item", nav).forEach(item => observer.observe(item));
+  layout();
+}
+
 function placeLedgerNavigation(view) {
   const nav = qs("#main-navigation");
   const home = qs("#navigation-home");
   const slot = qs(`[data-view-panel="${view}"] .ledger-navigation-slot`) || home;
-  if (slot && nav?.parentElement !== slot && typeof slot.append === "function") slot.append(nav);
+  if (slot && nav?.parentElement !== slot && typeof slot.append === "function") {
+    const buttons = qsa(".nav-scroll");
+    slot.append(nav);
+    if (buttons.length) {
+      nav.before(buttons[0]);
+      nav.after(buttons[1]);
+    }
+  }
   if (home) home.hidden = slot !== home;
 }
 
@@ -5318,7 +5435,7 @@ function savePendingDialogEdits() {
     submitter = qs("#casting-submit");
   } else if (target.id === "color-tail-stock-dialog") {
     form = qs("#color-tail-stock-form");
-    if (!canUseColorTailStock()) return;
+    if (!canRecordColorTailStock()) return;
     submitter = qs("#color-tail-submit");
   } else return;
   const warning = qs("#discard-dialog");
@@ -6009,7 +6126,12 @@ async function saveOrder(event) {
     return;
   }
   const order = orderFromForm(form);
-  if (!order.version && form._duplicateDecision) order.duplicateDecision = form._duplicateDecision;
+  if (form._duplicateDecision) order.duplicateDecision = form._duplicateDecision;
+  const base = form._editJob;
+  if (base && base.shippingStatus !== "shipped" && Number(base.quantity) !== Number(order.quantity) &&
+      order.stages.finish?.status === "done" && !polishingFinishReady(base)) {
+    order.stages = { ...order.stages, finish: { ...order.stages.finish, status: "working" } };
+  }
   try { order.stockPlannedQuantity = validateFinishedStockPlan(order, state.jobs.find((job) => job.id === order.id)); }
   catch (error) {
     showFieldError(form.elements.stockPlannedQuantity);
@@ -6238,6 +6360,16 @@ async function changeOrderArchive(request) {
       if (!saved) throw error;
     }
     if (state.accessRevoked) return;
+    if (saved?.code === "JOB_DUPLICATE") {
+      state.jobs = state.jobs.map(job => job === optimistic ? previous : job);
+      const matches = saved.matches.map(match => [match.customer, match.serialNo, match.product, match.id].filter(Boolean).join(" / "));
+      showToast(`復元する注文と重複する可能性があります。既存案件を確認してください。 ${matches.join("、")}`, {
+        tone: "error", sticky: true, action: { label: "別注文として復元", run: () => changeOrderArchive({
+          ...request, duplicateDecision: { action: "add_separate", signature: saved.duplicateSignature },
+        }) },
+      });
+      return;
+    }
     state.jobs = state.jobs.map((job) => job.id === id && Number(job.version) <= Number(saved.version) ? saved : job);
     if (archived) {
       announce("案件を削除しました");
@@ -7580,7 +7712,34 @@ async function migrateSheet(button, apply = false) {
   }
 }
 
+function bindLedgerSearch() {
+  const search = qs("#orders-search");
+  const details = qs(".ledger-tools .ledger-filters");
+  const summary = qs("summary", details);
+  const close = () => {
+    details.open = false;
+    summary.focus({ preventScroll: true });
+  };
+  qs("#orders-show-results").addEventListener("click", close);
+  document.addEventListener("click", event => {
+    if (details.open && !event.target.closest(".ledger-tools .ledger-filters, .ledger-search")) details.open = false;
+  });
+  document.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || state.activeView !== "orders" || qs("dialog[open]")) return;
+    if (event.key === "Escape" && details.open) {
+      event.preventDefault();
+      close();
+    } else if (event.key === "Enter" && event.target === search) {
+      event.preventDefault();
+      details.open = false;
+      search.blur();
+    }
+  });
+}
+
 function bindEvents() {
+  bindNavigationScroll();
+  bindLedgerSearch();
   qsa("[data-inventory-kind]").forEach((button) => button.addEventListener("click", () => {
     if (!canEdit() || state.accessRevoked || state.activeView !== "finishedStock" || inventoryKind === button.dataset.inventoryKind) return;
     showInventoryKind(button.dataset.inventoryKind);
@@ -7973,8 +8132,11 @@ function bindEvents() {
       announce(key === "sort"
         ? `${filteredJobs(scope).length}件を${element.selectedOptions[0]?.textContent || "指定順"}に並び替えました`
         : `${filteredJobs(scope).length}件に絞り込みました`);
-    }, key === "query" ? 250 : 0);
-    element.addEventListener(key === "query" ? "input" : "change", handler);
+    }, key === "query" ? 140 : 0);
+    if (key === "query") {
+      element.addEventListener("input", event => { if (!event.isComposing) handler(); });
+      element.addEventListener("compositionend", handler);
+    } else element.addEventListener("change", handler);
   });
   ["#completed-year", "#completed-month"].forEach((selector) => qs(selector).addEventListener("change", setCompletedPeriodFromControls));
 
@@ -8139,7 +8301,7 @@ async function init() {
   bindLedgerDisplay();
   switchView(state.activeView);
   prefetchEnabled = true;
-  if (await refreshData()) setRefreshFeedback("success", "データを読み込みました", true);
+  if (await refreshData()) qs("#live-region").textContent = "データを読み込みました";
   if (isAppsScript && !state.accessRevoked && state.mode === "live" && window.AppAccessSession) {
     void window.AppAccessSession.remember().then((result) => {
       if (result?.storageUnavailable && !state.accessRevoked) showToast("このブラウザーに本人確認を保存できませんでした。ブラウザーの保存設定を確認してください。", { tone: "error" });

@@ -511,13 +511,13 @@ test("unknown network failure retains inputs and request ID for retry even after
   assert.equal(h.calls.snapshots.length, 1);
 });
 
-test("changed failed payload gets a new request ID; double-submit and pending close are blocked", async () => {
+test("a corrected validation rejection gets a new ID; double-submit and pending close are blocked", async () => {
   const h = harness();
   const payloads = [];
   let finish;
   h.api.adjustMaterialStock = async (payload) => {
     payloads.push(payload);
-    if (payloads.length === 1) throw new Error("数量を確認してください");
+    if (payloads.length === 1) throw new Error("MATERIAL_INVALID: 数量を確認してください");
     return new Promise((resolve) => { finish = resolve; });
   };
   await h.click("adjust", { materialId: "straight" });
@@ -537,6 +537,59 @@ test("changed failed payload gets a new request ID; double-submit and pending cl
   await inFlight;
   assert.equal(h.dialog.open, false);
   assert.equal(h.inputs.note.disabled, false);
+});
+
+for (const [action, method] of Object.entries({ receive: "receiveMaterialOrder", adjust: "adjustMaterialStock",
+  order: "saveMaterialOrder", editOrder: "updateMaterialOrder", cancel: "cancelMaterialOrder" })) {
+  test(`P1-02 ${action}: a generic failure keeps the original ID, quantity and note until resolved`, async () => {
+    const h = harness(), sent = [];
+    const target = ["order", "adjust"].includes(action) ? { materialId: "straight" } : { materialOrder: "purchase-1" };
+    h.api[method] = async input => {
+      sent.push(input);
+      if (sent.length === 1) throw Error("Service execution failed");
+      return stock();
+    };
+    await h.click(action, target);
+    h.inputs.quantity.value = "4";
+    h.inputs.expectedDate.value = "2026-10-25";
+    h.inputs.note.value = "同一操作";
+    await h.submit();
+    assert.equal(h.inputs.note.disabled, true);
+    assert.equal(h.inputs.quantity.disabled, true);
+    assert.match(h.get("#material-form-status").textContent, /反映済みの可能性/);
+    h.inputs.quantity.value = "5";
+    h.inputs.note.value = "備考修正";
+    await h.click("close");
+    await h.click(action, target);
+    assert.equal(h.inputs.quantity.value, "4");
+    h.inputs.note.value = "訂正";
+    await h.submit();
+    assert.equal(h.dialog.open, false);
+    assert.deepEqual(sent[1], sent[0]);
+    await h.click(action, target);
+    h.inputs.quantity.value = "4";
+    h.inputs.expectedDate.value = "2026-10-25";
+    h.inputs.note.value = "同一操作";
+    await h.submit();
+    assert.notEqual(sent[2].requestId, sent[0].requestId);
+  });
+}
+
+test("P1-02 picking a different row then changing the material cannot bypass an unresolved adjustment", async () => {
+  const h = harness();
+  h.api.adjustMaterialStock = async payload => { h.calls.mutations.push(payload); throw Error("Service unavailable"); };
+  await h.click("adjust", { materialId: "straight" });
+  h.inputs.quantity.value = "4";
+  h.inputs.note.value = "棚卸";
+  await h.submit();
+  await h.click("close");
+  await h.click("adjust", { materialId: "tezoe" });
+  h.inputs.materialId.value = "straight";
+  h.inputs.quantity.value = "4";
+  h.inputs.note.value = "棚卸済";
+  await h.submit();
+  assert.equal(h.calls.mutations.length, 1);
+  assert.match(h.get("#material-form-status").textContent, /未確認/);
 });
 
 test("closing and reopening a failed adjustment restores its input and retains its retry identity", async () => {

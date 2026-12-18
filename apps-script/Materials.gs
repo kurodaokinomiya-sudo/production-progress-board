@@ -16,6 +16,35 @@ function readMaterialExclusionRecords_() {
 
 function readMaterialExclusions_() { return MaterialInventory.exclusions(readMaterialExclusionRecords_()); }
 
+// Owner-only preview in the script debugger. Never initialize sheets, append
+// opening balances, or send order details to the execution log.
+function previewMaterialDirectionCandidates_() {
+  requireOwnerAccess_();
+  if (!PropertiesService.getScriptProperties().getProperty("SPREADSHEET_ID")) throw new Error("管理対象のスプレッドシートが未設定です。");
+  var candidates = [];
+  readJobs_().forEach(function (job) {
+    var resolution = MaterialInventory.resolve(job);
+    var allocation = job.materials ? job.materials.allocation : [];
+    var mismatchedUses = (job.materials ? job.materials.history : []).filter(function (event) {
+      // Old movements retain the product name, but not the original code or shape.
+      return event.action === "use" && MaterialInventory.conflictsWithMaterial(event.product, event.materialId);
+    }).map(function (event) { return { id: event.id, date: event.date, materialId: event.materialId, quantity: event.quantity }; });
+    var mismatch = allocation.some(function (entry) {
+      return MaterialInventory.conflictsWithMaterial(job.specShape + " " + job.product, entry.materialId);
+    });
+    // A previously unresolved shorthand without a code may now be recognizable.
+    var unallocated = job.materials && resolution.materialId && resolution.quantity && !allocation.length;
+    if (!resolution.shapeConflict && !mismatch && !mismatchedUses.length && !unallocated) return;
+    candidates.push({
+      jobId: job.id, serialNo: job.serialNo, archived: job.archived, shippingStatus: job.shippingStatus,
+      product: job.product, productCode: job.productCode, specShape: job.specShape, quantity: job.quantity,
+      reason: resolution.shapeConflict ? resolution.reason : unallocated ? "現在の判定は" + resolution.materialId + "ですが、引当がありません。" : "引当時の型・向きと材料を確認してください。",
+      allocation: allocation, mismatchedUses: mismatchedUses
+    });
+  });
+  return candidates;
+}
+
 function saveMaterialExclusion(input) {
   requireEditorAccess_();
   ensureSystem_();
